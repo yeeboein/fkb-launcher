@@ -12,7 +12,7 @@ ARM64 builds, so FKB Launcher runs it in [Waydroid](https://waydro.id) and handl
 - starts the Waydroid container and session when needed
 - opens Roblox, or joins a game straight from a website link
 - registers as the handler for `roblox-player:` / `roblox:` links, so the website's **Play** button works
-- uses [Sober](https://sober.vinegarhq.org) if it is installed and runnable (backend `auto`)
+- uses [Sober](https://vinegarhq.org/Sober/) if it is installed and runnable (backend `auto`)
 
 ## Requirements
 
