@@ -190,26 +190,19 @@ class Window(Adw.ApplicationWindow):
         self.hero_title = Gtk.Label(css_classes=["hero-title"], margin_top=8)
         self.hero_sub = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=52,
                                   css_classes=["dim-label"])
-        self.play_btn = Gtk.Button(label="Play Roblox", halign=Gtk.Align.CENTER, margin_top=10,
+        self.play_btn = Gtk.Button(label="Launch Android", halign=Gtk.Align.CENTER, margin_top=10,
                                    css_classes=["suggested-action", "pill"])
-        self.play_btn.connect("clicked", lambda *_: self.on_play())
+        self.play_btn.connect("clicked", lambda *_: self.launch_android())
+        self.roblox_btn = Gtk.Button(label="Open Roblox directly", halign=Gtk.Align.CENTER,
+                                     css_classes=["flat"])
+        self.roblox_btn.connect("clicked", lambda *_: self.on_play())
         self.busy_box = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, visible=False, margin_top=6)
         self.busy_box.append(Gtk.Spinner(spinning=True))
         self.busy_label = Gtk.Label(css_classes=["dim-label"])
         self.busy_box.append(self.busy_label)
-        for w in (logo, self.hero_title, self.hero_sub, self.play_btn, self.busy_box):
+        for w in (logo, self.hero_title, self.hero_sub, self.play_btn, self.roblox_btn, self.busy_box):
             box.append(w)
         hero = box
-
-        join = Adw.PreferencesGroup(title="Join a game directly",
-                                    description="Optional. Paste a roblox.com game link, a private-server link or a place ID "
-                                                "and the Roblox app opens straight into it.")
-        self.link_row = Adw.EntryRow(title="Game link or place ID")
-        self.link_row.connect("entry-activated", lambda *_: self.on_join())
-        self.join_btn = Gtk.Button(label="Join", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
-        self.join_btn.connect("clicked", lambda *_: self.on_join())
-        self.link_row.add_suffix(self.join_btn)
-        join.add(self.link_row)
 
         apk = Adw.PreferencesGroup(title="Roblox app",
                                    description="FKB Launcher never downloads Roblox. Choose your own "
@@ -219,7 +212,7 @@ class Window(Adw.ApplicationWindow):
         self.apk_btn.connect("clicked", lambda *_: self.choose_apk(launch_after=False))
         self.apk_row.add_suffix(self.apk_btn)
         apk.add(self.apk_row)
-        return make_page(hero, join, apk)
+        return make_page(hero, apk)
 
     # ---------------------------------------------------------------- Setup page
     def build_setup(self):
@@ -416,6 +409,7 @@ class Window(Adw.ApplicationWindow):
         else:
             self.banner.set_revealed(False)
 
+        self.play_btn.set_label("Launch Android")
         if blockers:
             self.hero_title.set_label("Setup needed")
             self.hero_sub.set_label(f"{blockers[0][0]}. {cap(blockers[0][1])}" if blockers[0][1] else blockers[0][0])
@@ -423,15 +417,10 @@ class Window(Adw.ApplicationWindow):
             self.play_btn.remove_css_class("suggested-action")
         else:
             self.play_btn.add_css_class("suggested-action")
-            if rb == "0":
-                self.hero_title.set_label("One last step")
-                self.hero_sub.set_label("Choose your 64-bit ARM Roblox APK to finish setting up.")
-                self.play_btn.set_label("Choose Roblox APK…")
-            else:
-                self.hero_title.set_label("Ready to play")
-                self.hero_sub.set_label("Roblox is installed. Press Play to open it." if rb == "1" else
-                                        "Opens the full Roblox app in its own window. Sign-in, friends, search and games all happen there.")
-                self.play_btn.set_label("Play Roblox")
+            self.hero_title.set_label("Ready")
+            self.hero_sub.set_label("Opens the Android desktop on Linux. Roblox is an app inside it, "
+                                    "and sign-in, friends and games all happen there.")
+        self.roblox_btn.set_label("Open Roblox directly" if rb != "0" else "Install Roblox…")
 
         if rb == "1":
             self.apk_row.set_subtitle("Installed in Waydroid")
@@ -450,7 +439,7 @@ class Window(Adw.ApplicationWindow):
         self.busy = busy
         self.busy_box.set_visible(busy)
         self.busy_label.set_label(text)
-        for w in (self.play_btn, self.join_btn, self.apk_btn, self.link_row):
+        for w in (self.play_btn, self.roblox_btn, self.apk_btn):
             w.set_sensitive(not busy)
 
     # ---------------------------------------------------------------- actions
@@ -475,14 +464,15 @@ class Window(Adw.ApplicationWindow):
         else:
             self.launch(link)
 
-    def on_join(self):
-        text = self.link_row.get_text().strip()
-        if not text:
-            self.toasts.add_toast(Adw.Toast.new("Paste a game link or place ID first"))
-            return
-        if text.isdigit():
-            text = f"https://www.roblox.com/games/{text}"
-        self.on_play(link=text)
+    def launch_android(self):
+        def done(code, lines):
+            if code != 0:
+                self.show_error("Couldn't open Android", lines)
+            else:
+                self.toasts.add_toast(Adw.Toast.new("Android is opening"))
+            self.refresh()
+
+        self.run(["android"], "Starting Android…", done)
 
     def launch(self, link=None):
         args = ["launch"] + ([link] if link else [])

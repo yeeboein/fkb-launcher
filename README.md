@@ -5,10 +5,10 @@ Snapdragon X laptops, Asahi Linux on Apple Silicon, and similar.
 
 ## What you get
 
-- **A window** (`fkb-launcher-gui`, GTK 4 + libadwaita): a Play button, a box to join a game from a link,
-  a Setup checklist for your machine, Settings, and a Log. It is a thin launcher, like
-  [Sober](https://vinegarhq.org/Sober/): it opens the **full Roblox app**, and sign-in, friends, search and
-  games all happen inside that app. FKB Launcher never sees your password.
+- **A window** (`fkb-launcher-gui`, GTK 4 + libadwaita): a **Launch Android** button that starts Waydroid and
+  opens the Android desktop, an **Open Roblox directly** button, a Setup checklist for your machine, Settings,
+  and a Log. It is a thin launcher, like [Sober](https://vinegarhq.org/Sober/): sign-in, friends, search and
+  games all happen inside Roblox itself. FKB Launcher never sees your password.
 - **A command line** (`fkb-launcher`) that does the same work, for scripts and terminals.
 
 ## How it works
@@ -103,6 +103,7 @@ Before handing an APK to Waydroid, the launcher checks that:
 fkb-launcher                                          # open Roblox
 fkb-launcher 'https://www.roblox.com/games/606849621' # join a game
 fkb-launcher install-apk                              # choose / replace your Roblox APK
+fkb-launcher android                                  # start Waydroid, open the Android desktop
 fkb-launcher stop                                     # shut down Waydroid
 fkb-launcher doctor                                   # diagnose problems
 ```

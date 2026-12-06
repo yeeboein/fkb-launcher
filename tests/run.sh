@@ -122,6 +122,11 @@ for d in arch gentoo; do
     esac
 done
 
+# ---- android: start Waydroid and show the Android desktop
+reset; run android; eq "android command succeeds" 0 $?
+eq "android shows the full UI" "waydroid show-full-ui" "$(grep 'show-full-ui' "$tmp/state/log")"
+reset; PATH="/usr/bin:/bin" FKB_NO_LOG=1 HOME="$tmp/home" "$launcher" android </dev/null >/dev/null 2>&1; eq "android without Waydroid fails" 1 $?
+
 # ---- status (machine-readable state the window reads)
 st() { FKB_TEST_ARCH="$1" FKB_TEST_PAGESIZE="$2" FKB_TEST_MODEL="$3" FKB_TEST_GPU="$4" FKB_TEST_BINDER=1 run status; }
 out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
