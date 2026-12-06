@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=FKB Launcher
+GenericName=Roblox Launcher
+Comment=Play Roblox on Linux ARM64
+Exec=fkb-launcher %u
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=roblox;game;launcher;
+MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
+StartupNotify=true
+Actions=Doctor;StopWaydroid;
+
+[Desktop Action Doctor]
+Name=Check setup
+Exec=bash -c 'fkb-launcher doctor; echo; read -r -p "Press Enter to close" _'
+Terminal=true
+
+[Desktop Action StopWaydroid]
+Name=Stop Waydroid session
+Exec=fkb-launcher stop

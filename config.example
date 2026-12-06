@@ -1,0 +1,11 @@
+# Copy to ~/.config/fkb-launcher/config
+# Environment variables with the same name take priority.
+
+# auto = Sober if installed, otherwise Waydroid
+FKB_BACKEND=auto
+
+# 1 = show the whole Android desktop instead of just the Roblox window
+FKB_WAYDROID_FULL_UI=0
+
+# Seconds to wait for the Waydroid session to boot
+FKB_SESSION_TIMEOUT=60

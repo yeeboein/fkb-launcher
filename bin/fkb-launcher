@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# FKB Launcher (fkb-launcher) - Roblox launcher for Linux on ARM64 (aarch64).
+#
+# Roblox ships no Linux client, and the Windows client's anti-cheat
+# (Hyperion) refuses to run under Wine/Box64/FEX. On ARM64 the practical
+# route is the official Roblox *Android* app, which has native arm64-v8a
+# builds, running in a Waydroid container. If Sober (the Vinegar team's
+# Roblox runner) is installed and runnable, it can be used instead.
+#
+# Backends:
+#   waydroid  Roblox Android app (com.roblox.client) inside Waydroid
+#   sober     org.vinegarhq.Sober flatpak
+#   auto      sober if installed for this machine, else waydroid (default)
+
+set -euo pipefail
+
+readonly APP_NAME="FKB Launcher"
+readonly VERSION="0.1.0"
+readonly PROG="${0##*/}"
+readonly ROBLOX_PKG="com.roblox.client"
+readonly SOBER_ID="org.vinegarhq.Sober"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fkb-launcher"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/fkb-launcher"
+LOG_FILE="$STATE_DIR/launcher.log"
+
+# Defaults (override in $CONFIG_FILE or via environment).
+: "${FKB_BACKEND:=auto}"           # auto | waydroid | sober
+: "${FKB_WAYDROID_FULL_UI:=0}"     # 1 = show full Android UI instead of just Roblox
+: "${FKB_SESSION_TIMEOUT:=60}"     # seconds to wait for the Waydroid session
+
+# ---------------------------------------------------------------- helpers
+
+log()  { printf '[%s] %s\n' "$PROG" "$*" >&2; _logfile "$*"; }
+warn() { printf '[%s] warning: %s\n' "$PROG" "$*" >&2; _logfile "WARN $*"; }
+die()  { printf '[%s] error: %s\n' "$PROG" "$*" >&2; _logfile "ERROR $*"; notify "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+_logfile() {
+    [[ -n "${FKB_NO_LOG:-}" ]] && return 0
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+notify() {
+    # Surface errors when launched from a browser/desktop with no terminal.
+    if [[ ! -t 2 ]] && have notify-send; then
+        notify-send -a "$APP_NAME" -i applications-games "$APP_NAME" "$1" 2>/dev/null || true
+    fi
+}
+
+load_config() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        # Only accept simple KEY=VALUE lines for FKB_* keys; never source arbitrary code.
+        local key value
+        while IFS='=' read -r key value; do
+            [[ "$key" =~ ^[[:space:]]*FKB_[A-Z_]+$ ]] || continue
+            key="${key//[[:space:]]/}"
+            value="${value%\"}"; value="${value#\"}"
+            # Environment wins over config file.
+            [[ -n "${!key+x}" && -n "${_FKB_ENV_SET[$key]:-}" ]] && continue
+            printf -v "$key" '%s' "$value"
+        done <"$CONFIG_FILE"
+    fi
+}
+
+arch() { uname -m; }
+
+is_arm64() { [[ "$(arch)" == "aarch64" || "$(arch)" == "arm64" ]]; }
+
+# ------------------------------------------------------- URI translation
+
+# Prints the place ID referenced by a Roblox link, or nothing.
+# Handles:
+#   roblox-player:1+launchmode:play+...+placelauncherurl:https%3A%2F%2F...%3FplaceId%3D123...
+#   roblox://placeId=123 / roblox://experiences/start?placeId=123
+#   https://www.roblox.com/games/123/Name   (also /games/start?placeId=123)
+extract_place_id() {
+    local uri="$1" decoded
+    decoded="$(urldecode "$uri")"
+    if [[ "$decoded" =~ [Pp]lace[Ii][Dd]=([0-9]+) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    elif [[ "$decoded" =~ roblox\.com/games/([0-9]+) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
+# Prints a private-server link code if the link has one.
+extract_link_code() {
+    local decoded
+    decoded="$(urldecode "$1")"
+    if [[ "$decoded" =~ [Ll]ink[Cc]ode=([A-Za-z0-9_-]+) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
+urldecode() {
+    local s="${1//+/ }"
+    printf '%b' "${s//%/\\x}"
+}
+
+# Converts any supported Roblox link into a deep link the Android app opens.
+to_android_uri() {
+    local uri="$1" place code
+    place="$(extract_place_id "$uri")"
+    code="$(extract_link_code "$uri")"
+    if [[ -z "$place" ]]; then
+        # Unknown form, e.g. a bare roblox:// link: pass it through untouched.
+        [[ "$uri" == roblox://* ]] && printf '%s\n' "$uri"
+        return 0
+    fi
+    if [[ -n "$code" ]]; then
+        printf 'roblox://placeId=%s&linkCode=%s\n' "$place" "$code"
+    else
+        printf 'roblox://placeId=%s\n' "$place"
+    fi
+}
+
+# ------------------------------------------------------------ backends
+
+sober_installed() {
+    have flatpak && flatpak info "$SOBER_ID" >/dev/null 2>&1
+}
+
+waydroid_session_running() {
+    waydroid status 2>/dev/null | grep -Eq '^Session:[[:space:]]+RUNNING'
+}
+
+waydroid_initialized() {
+    waydroid status 2>/dev/null | grep -Eq '^Container:' &&
+        ! waydroid status 2>/dev/null | grep -qi 'not initialized'
+}
+
+roblox_installed_in_waydroid() {
+    waydroid app list 2>/dev/null | grep -q "packageName: $ROBLOX_PKG"
+}
+
+ensure_waydroid_session() {
+    have waydroid || die "Waydroid is not installed. Run '$PROG doctor' for setup steps."
+    waydroid_initialized || die "Waydroid is not initialized. Run: sudo waydroid init"
+
+    if ! systemctl is-active --quiet waydroid-container 2>/dev/null; then
+        warn "waydroid-container service is not active; trying to start it (may ask for your password)"
+        if have pkexec && [[ ! -t 0 ]]; then
+            pkexec systemctl start waydroid-container || true
+        else
+            sudo systemctl start waydroid-container || true
+        fi
+    fi
+
+    if ! waydroid_session_running; then
+        log "starting Waydroid session..."
+        mkdir -p "$STATE_DIR"
+        nohup waydroid session start >>"$STATE_DIR/waydroid-session.log" 2>&1 &
+        local waited=0
+        until waydroid_session_running; do
+            (( waited >= FKB_SESSION_TIMEOUT )) &&
+                die "Waydroid session did not start within ${FKB_SESSION_TIMEOUT}s (see $STATE_DIR/waydroid-session.log)"
+            sleep 1
+            (( waited++ )) || true
+        done
+        # Give Android's package manager a moment after boot.
+        sleep 3
+    fi
+}
+
+launch_waydroid() {
+    local uri="${1:-}" target
+    ensure_waydroid_session
+    roblox_installed_in_waydroid ||
+        die "Roblox is not installed in Waydroid. Install it with '$PROG install-apk <roblox.apk>' or from the Play Store in Waydroid."
+
+    [[ "$FKB_WAYDROID_FULL_UI" == 1 ]] && { waydroid show-full-ui >/dev/null 2>&1 & }
+
+    if [[ -n "$uri" ]]; then
+        target="$(to_android_uri "$uri")"
+        if [[ -n "$target" ]]; then
+            log "joining: $target"
+            waydroid app intent android.intent.action.VIEW "$target"
+            return
+        fi
+        warn "could not read a place from '$uri'; opening Roblox home instead"
+    fi
+    log "launching Roblox (Waydroid)"
+    waydroid app launch "$ROBLOX_PKG"
+}
+
+launch_sober() {
+    local uri="${1:-}"
+    sober_installed || die "Sober ($SOBER_ID) is not installed."
+    log "launching Roblox (Sober)"
+    if [[ -n "$uri" ]]; then
+        exec flatpak run "$SOBER_ID" "$uri"
+    else
+        exec flatpak run "$SOBER_ID"
+    fi
+}
+
+pick_backend() {
+    case "$FKB_BACKEND" in
+        sober|waydroid) printf '%s\n' "$FKB_BACKEND" ;;
+        auto)
+            if sober_installed; then echo sober
+            else echo waydroid
+            fi ;;
+        *) die "unknown backend '$FKB_BACKEND' (use auto, waydroid or sober)" ;;
+    esac
+}
+
+# ------------------------------------------------------------ commands
+
+cmd_launch() {
+    local uri="${1:-}" backend
+    backend="$(pick_backend)"
+    _logfile "launch backend=$backend uri=$uri"
+    case "$backend" in
+        sober)    launch_sober "$uri" ;;
+        waydroid) launch_waydroid "$uri" ;;
+    esac
+}
+
+cmd_install_apk() {
+    local apk="${1:-}"
+    [[ -n "$apk" ]] || die "usage: $PROG install-apk <path-to-roblox.apk>"
+    [[ -f "$apk" ]] || die "no such file: $apk"
+    case "$apk" in
+        *.apk) ;;
+        *.xapk|*.apks|*.apkm) die "split APK bundles are not supported by 'waydroid app install'; use a single universal or arm64-v8a .apk" ;;
+    esac
+    ensure_waydroid_session
+    log "installing $apk into Waydroid..."
+    waydroid app install "$apk"
+    if roblox_installed_in_waydroid; then
+        log "Roblox installed. Start it with: $PROG"
+    else
+        warn "install finished but $ROBLOX_PKG is not listed yet; check 'waydroid app list'"
+    fi
+}
+
+cmd_stop() {
+    have waydroid || die "Waydroid is not installed."
+    waydroid_session_running && waydroid session stop
+    log "Waydroid session stopped"
+}
+
+check() { # check <0|1> <label> [hint]
+    if [[ "$1" == 0 ]]; then
+        printf '  [ ok ] %s\n' "$2"
+    else
+        printf '  [FAIL] %s\n' "$2"
+        if [[ -n "${3:-}" ]]; then printf '         -> %s\n' "$3"; fi
+    fi
+}
+
+try() { if "$@" >/dev/null 2>&1; then echo 0; else echo 1; fi; }
+
+has_binder() {
+    [[ -e /dev/binder || -e /dev/binderfs ]] || grep -q binder /proc/filesystems 2>/dev/null
+}
+
+on_wayland() { [[ "${XDG_SESSION_TYPE:-}" == wayland || -n "${WAYLAND_DISPLAY:-}" ]]; }
+
+links_registered() {
+    [[ "$(xdg-mime query default x-scheme-handler/roblox-player 2>/dev/null)" == fkb-launcher.desktop ]]
+}
+
+cmd_doctor() {
+    echo "$APP_NAME $VERSION"
+    echo "System: $(uname -srm)"
+    echo "Distro: $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null || true)"
+    echo "Session: ${XDG_SESSION_TYPE:-unknown}  Wayland display: ${WAYLAND_DISPLAY:-none}"
+    echo "Backend setting: $FKB_BACKEND -> $(FKB_NO_LOG=1 pick_backend 2>/dev/null || echo '?')"
+    echo
+
+    echo "Architecture"
+    check "$(try is_arm64)" "64-bit ARM CPU ($(arch))" "FKB Launcher targets aarch64; it will still try to run"
+    echo
+
+    echo "Waydroid backend"
+    check "$(try have waydroid)" "waydroid installed" "install it: https://docs.waydro.id/usage/install-on-desktops"
+    if have waydroid; then
+        check "$(try has_binder)" "kernel binder support" "your kernel needs CONFIG_ANDROID_BINDER_IPC (binder_linux module or binderfs)"
+        check "$(try systemctl is-active --quiet waydroid-container)" "waydroid-container service running" "sudo systemctl enable --now waydroid-container"
+        check "$(try waydroid_initialized)" "waydroid initialized" "sudo waydroid init   (add -s GAPPS for the Play Store)"
+        check "$(try on_wayland)" "running under Wayland" "Waydroid needs a Wayland session; on X11 run it inside 'cage' or 'weston'"
+        if waydroid_session_running; then
+            check "$(try roblox_installed_in_waydroid)" "Roblox app installed in Waydroid" "$PROG install-apk <roblox.apk>, or install from the Play Store"
+        else
+            echo "  [ -- ] Roblox app check skipped (Waydroid session not running; '$PROG' starts it)"
+        fi
+    fi
+    echo
+
+    echo "Sober backend (optional)"
+    check "$(try have flatpak)" "flatpak installed" "only needed for Sober"
+    check "$(try sober_installed)" "Sober installed" "Sober is x86_64-focused; on ARM64 Waydroid is the supported path"
+    echo
+
+    echo "Link handling"
+    check "$(try links_registered)" "roblox-player: links open with FKB Launcher" "re-run ./install.sh"
+    echo
+    echo "Log file: $LOG_FILE"
+}
+
+usage() {
+    cat <<USAGE
+$APP_NAME $VERSION - Roblox launcher for Linux ARM64
+
+Usage:
+  $PROG [LINK]               Launch Roblox, or join the game in LINK
+  $PROG launch [LINK]        Same as above
+  $PROG install-apk FILE     Install a Roblox .apk into Waydroid
+  $PROG stop                 Stop the Waydroid session
+  $PROG doctor               Check that everything is set up
+  $PROG uri LINK             Show the deep link a browser link turns into
+  $PROG --version | --help
+
+LINK can be a roblox-player: / roblox:// link (what the website's Play
+button opens) or a https://www.roblox.com/games/<id> URL.
+
+Options (env vars or $CONFIG_FILE):
+  FKB_BACKEND=auto|waydroid|sober   (current: $FKB_BACKEND)
+  FKB_WAYDROID_FULL_UI=0|1          show the whole Android desktop
+  FKB_SESSION_TIMEOUT=60            seconds to wait for Waydroid to boot
+USAGE
+}
+
+main() {
+    declare -gA _FKB_ENV_SET=()
+    local v
+    for v in FKB_BACKEND FKB_WAYDROID_FULL_UI FKB_SESSION_TIMEOUT; do
+        [[ -n "$(printenv "$v" || true)" ]] && _FKB_ENV_SET[$v]=1
+    done
+    load_config
+
+    case "${1:-}" in
+        -h|--help|help) usage ;;
+        -V|--version)   echo "$APP_NAME $VERSION" ;;
+        doctor)         cmd_doctor ;;
+        install-apk)    shift; cmd_install_apk "${1:-}" ;;
+        stop)           cmd_stop ;;
+        uri)            shift; to_android_uri "${1:?usage: $PROG uri LINK}" ;;
+        launch)         shift; cmd_launch "${1:-}" ;;
+        "")             cmd_launch "" ;;
+        roblox*|http*://*roblox.com/*) cmd_launch "$1" ;;
+        *)              usage >&2; exit 2 ;;
+    esac
+}
+
+# Allow tests to source this file without running main.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
