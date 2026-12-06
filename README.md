@@ -103,7 +103,6 @@ Before handing an APK to Waydroid, the launcher checks that:
 fkb-launcher                                          # open Roblox
 fkb-launcher 'https://www.roblox.com/games/606849621' # join a game
 fkb-launcher install-apk                              # choose / replace your Roblox APK
-fkb-launcher android                                  # start Waydroid, open the Android desktop
 fkb-launcher stop                                     # shut down Waydroid
 fkb-launcher doctor                                   # diagnose problems
 ```

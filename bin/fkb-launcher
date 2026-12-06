@@ -414,14 +414,6 @@ cmd_launch() {
     esac
 }
 
-# Starts Waydroid and shows the full Android desktop (Roblox is an app inside it).
-cmd_android() {
-    have waydroid || die "Waydroid is not installed. Run '$PROG doctor' for setup steps."
-    ensure_waydroid_session
-    log "opening Android (Waydroid)"
-    waydroid show-full-ui
-}
-
 cmd_install_apk() {
     local apk="${1:-}"
     if [[ -z "$apk" ]]; then apk="$(choose_apk)" || exit 1; fi
@@ -549,11 +541,11 @@ hint() {
         zip:gentoo) echo "sudo emerge app-arch/unzip" ;;
         zip:*)      echo "install unzip" ;;
         gpu:*)
-            if is_apple_silicon; then echo "your Apple chip has no Linux GPU driver yet (Asahi supports M1/M2; newer chips such as the A18 Pro in the MacBook Neo are not there yet). Roblox needs one."
+            if is_apple_silicon; then echo "no GPU render device found. Mainline Asahi only supports M1/M2; newer chips (such as the A18 Pro) need a distro that ships a GPU driver for them, for example Aurora Silicon. Check that its GPU driver is installed and loaded."
             else echo "no GPU driver is loaded; Waydroid and Roblox need Mesa GPU acceleration"
             fi ;;
         pages:*)
-            if is_apple_silicon; then echo "Asahi kernels use 16K pages, but Android images expect 4K. Waydroid will likely fail unless your distro offers a 4K-page kernel."
+            if is_apple_silicon; then echo "Apple Silicon Linux kernels usually use 16K pages, but Android images expect 4K. Waydroid may fail unless your distro offers a 4K-page kernel or has already handled this."
             else echo "Android images expect 4K pages; boot a 4K-page kernel"
             fi ;;
         picker:arch)   echo "optional: sudo pacman -S zenity (GNOME) or kdialog (KDE) for a graphical APK picker" ;;
@@ -623,7 +615,6 @@ Usage:
   $PROG install-apk [FILE]   Install your arm64-v8a Roblox .apk into Waydroid
                              (no FILE: opens a file picker)
   $PROG check-apk [FILE]     Check an APK is Roblox for 64-bit ARM, without installing
-  $PROG android              Start Waydroid and open the Android desktop
   $PROG stop                 Stop the Waydroid session
   $PROG doctor               Check that everything is set up
   $PROG uri LINK             Show the deep link a browser link turns into
@@ -657,7 +648,6 @@ main() {
         status)         cmd_status ;;
         install-apk)    shift; cmd_install_apk "${1:-}" ;;
         check-apk)      shift; cmd_check_apk "${1:-}" ;;
-        android)        cmd_android ;;
         stop)           cmd_stop ;;
         uri)            shift; to_android_uri "${1:?usage: $PROG uri LINK}" ;;
         launch)         shift; cmd_launch "${1:-}" ;;
