@@ -143,5 +143,28 @@ touch "$tmp/state/installed"
 out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
 eq "status: session running, Roblox installed" "roblox=1" "$(grep '^roblox=' <<<"$out")"
 
+# ---- translations: every UI string translated in every language, placeholders intact
+tr_report="$(python3 -I - "$here/../bin/fkb-launcher-gui" "$here/../share/fkb-launcher/translations" <<'PY'
+import ast, glob, json, os, re, sys
+src, trdir = sys.argv[1], sys.argv[2]
+keys = {n.args[0].value for n in ast.walk(ast.parse(open(src, encoding="utf-8").read()))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_"
+        and n.args and isinstance(n.args[0], ast.Constant)}
+ph = lambda t: sorted(re.findall(r"\{\w+\}", t))
+files = sorted(glob.glob(os.path.join(trdir, "*.json")))
+print("files", len(files))
+for f in files:
+    d = json.load(open(f, encoding="utf-8"))
+    code = os.path.basename(f)[:-5]
+    for k in sorted(keys - set(d)):  print(f"{code}: missing: {k[:60]}")
+    for k in sorted(set(d) - keys):  print(f"{code}: stale: {k[:60]}")
+    for k, v in d.items():
+        if k in keys and (not v.strip() or ph(k) != ph(v)): print(f"{code}: bad: {k[:60]}")
+PY
+)"
+n_files="$(sed -n '1s/^files //p' <<<"$tr_report")"
+eq "translations: at least 8 language files" 1 "$(( n_files >= 8 ))"
+eq "translations: complete, no stale or broken entries" "" "$(tail -n +2 <<<"$tr_report")"
+
 echo "passed: $pass  failed: $fail"
 (( fail == 0 ))

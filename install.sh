@@ -9,6 +9,7 @@ PREFIX="${PREFIX:-$HOME/.local}"
 bindir="$PREFIX/bin"
 appdir="$PREFIX/share/applications"
 icondir="$PREFIX/share/icons/hicolor/scalable/apps"
+trdir="$PREFIX/share/fkb-launcher/translations"
 
 case "$(uname -m)" in
     aarch64|arm64) ;;
@@ -20,6 +21,10 @@ install -Dm755 "$here/bin/fkb-launcher-gui" "$bindir/fkb-launcher-gui"
 install -Dm644 "$here/share/applications/fkb-launcher.desktop"      "$appdir/fkb-launcher.desktop"
 install -Dm644 "$here/share/applications/org.fkb.Launcher.desktop"  "$appdir/org.fkb.Launcher.desktop"
 install -Dm644 "$here/share/icons/hicolor/scalable/apps/org.fkb.Launcher.svg" "$icondir/org.fkb.Launcher.svg"
+
+for f in "$here"/share/fkb-launcher/translations/*.json; do
+    install -Dm644 "$f" "$trdir/$(basename "$f")"
+done
 
 # Absolute paths in Exec= so browsers and menus work even if ~/.local/bin is not on PATH.
 sed -i -e "s|^Exec=fkb-launcher-gui|Exec=$bindir/fkb-launcher-gui|" \

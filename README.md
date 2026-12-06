@@ -132,6 +132,17 @@ The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
   NVIDIA GPUs are not supported by Waydroid.
 - On X11, run Waydroid inside a nested Wayland compositor such as `cage` or `weston`.
 
+## Languages
+
+The window is available in **English, Español, Français, Deutsch, Português (Brasil), 日本語, 简体中文, Gaeilge
+and Magyar**. It follows your system language, or pick one under **Settings → Language** (restart to apply).
+The command-line tool (`fkb-launcher`, `doctor`) and the messages it prints stay in English.
+
+The translations were written without native review, and the Irish and Hungarian ones especially would benefit
+from a check. To fix or add a language, edit or add `share/fkb-launcher/translations/<code>.json` (English text
+on the left, translation on the right, keep placeholders like `{k}` unchanged). `tests/run.sh` fails if a file
+is missing a string or breaks a placeholder.
+
 ## Screenshots
 
 [`docs/preview.html`](docs/preview.html) shows the real window, rendered from the actual app. The

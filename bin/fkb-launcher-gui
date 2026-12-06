@@ -23,7 +23,8 @@ VERSION = "0.3.0"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "fkb-launcher", "config")
 # Languages the window can be shown in. Names are written in their own language.
 LANGS = [("auto", None), ("en", "English"), ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"),
-         ("pt_BR", "Português (Brasil)"), ("ja", "日本語"), ("zh_CN", "简体中文")]
+         ("pt_BR", "Português (Brasil)"), ("ja", "日本語"), ("zh_CN", "简体中文"),
+         ("ga", "Gaeilge"), ("hu", "Magyar")]
 _TR = {}
 
 
@@ -167,11 +168,6 @@ def run_engine(args, on_line, on_done):
         s.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
 
     stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
-
-
-def cap(text):
-    """Hints from the engine start lowercase; show them as sentences."""
-    return text[:1].upper() + text[1:] if text else text
 
 
 def make_page(*groups):
