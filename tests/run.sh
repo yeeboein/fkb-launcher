@@ -117,10 +117,29 @@ for d in arch gentoo; do
     out="$(FKB_INIT=openrc HOME="$tmp/home" PATH="$tmp/bin:$PATH" FAKE_STATE="$tmp/state" FKB_NO_LOG=1 \
            bash -c 'D=$2; source "$1"; distro_id() { echo "$D"; }; hint install; hint binder' _ "$launcher" "$d")"
     case $d in
-      arch)   [[ "$out" == *AUR* && "$out" == *linux-zen* ]]; eq "arch hints" 0 $? ;;
-      gentoo) [[ "$out" == *GURU* && "$out" == *CONFIG_ANDROID_BINDERFS* ]]; eq "gentoo hints" 0 $? ;;
+      arch)   if [[ "$out" == *AUR* && "$out" == *linux-zen* ]]; then rc=0; else rc=1; fi; eq "arch hints" 0 "$rc" ;;
+      gentoo) if [[ "$out" == *GURU* && "$out" == *CONFIG_ANDROID_BINDERFS* ]]; then rc=0; else rc=1; fi; eq "gentoo hints" 0 "$rc" ;;
     esac
 done
+
+# ---- status (machine-readable state the window reads)
+st() { FKB_TEST_ARCH="$1" FKB_TEST_PAGESIZE="$2" FKB_TEST_MODEL="$3" FKB_TEST_GPU="$4" FKB_TEST_BINDER=1 run status; }
+out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
+eq "status: arm64 key present and 1" "arm64=1" "$(grep '^arm64=' <<<"$out")"
+eq "status: every key is lowercase [a-z0-9_] = value" "0" "$(grep -vcE '^[a-z0-9_]+=' <<<"$out")"
+out="$(st x86_64 4096 'PC' 1)"
+eq "status: x86 is not arm64" "arm64=0" "$(grep '^arm64=' <<<"$out")"
+out="$(st aarch64 16384 'Apple MacBook Neo (A18 Pro)' 0)"
+eq "status: Apple Silicon detected" "apple_silicon=1" "$(grep '^apple_silicon=' <<<"$out")"
+eq "status: 16K pages reported" "page_size=16384" "$(grep '^page_size=' <<<"$out")"
+eq "status: no GPU reported" "gpu=0" "$(grep '^gpu=' <<<"$out")"
+grep -q '^hint_gpu=.*A18 Pro' <<<"$out"; eq "status: Neo GPU hint names the chip" 0 $?
+reset
+out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
+eq "status: session running, Roblox not installed" "roblox=0" "$(grep '^roblox=' <<<"$out")"
+touch "$tmp/state/installed"
+out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
+eq "status: session running, Roblox installed" "roblox=1" "$(grep '^roblox=' <<<"$out")"
 
 echo "passed: $pass  failed: $fail"
 (( fail == 0 ))

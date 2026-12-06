@@ -18,7 +18,7 @@
 set -euo pipefail
 
 readonly APP_NAME="FKB Launcher"
-readonly VERSION="0.2.0"
+readonly VERSION="0.3.0"
 readonly PROG="${0##*/}"
 readonly ROBLOX_PKG="com.roblox.client"
 readonly SOBER_ID="org.vinegarhq.Sober"
@@ -68,9 +68,33 @@ load_config() {
     fi
 }
 
-arch() { uname -m; }
+arch() { echo "${FKB_TEST_ARCH:-$(uname -m)}"; }
 
 is_arm64() { [[ "$(arch)" == "aarch64" || "$(arch)" == "arm64" ]]; }
+
+page_size() { echo "${FKB_TEST_PAGESIZE:-$(getconf PAGESIZE 2>/dev/null || echo 4096)}"; }
+
+# Android (and so Waydroid) images expect 4K memory pages. Asahi Linux kernels on
+# Apple Silicon use 16K pages.
+page_size_ok() { [[ "$(page_size)" == 4096 ]]; }
+
+machine_model() {
+    if [[ -n "${FKB_TEST_MODEL:-}" ]]; then echo "$FKB_TEST_MODEL"; return; fi
+    local m=""
+    [[ -r /proc/device-tree/model ]] && m="$(tr -d '\0' </proc/device-tree/model 2>/dev/null)"
+    [[ -z "$m" && -r /sys/class/dmi/id/product_name ]] && m="$(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+    echo "${m:-unknown}"
+}
+
+is_apple_silicon() {
+    [[ "$(machine_model)" == Apple* ]] ||
+        { [[ -z "${FKB_TEST_MODEL:-}" && -r /proc/device-tree/compatible ]] && tr '\0' '\n' </proc/device-tree/compatible | grep -q '^apple,'; }
+}
+
+has_gpu() { # any DRM render node = a GPU driver with acceleration
+    [[ -n "${FKB_TEST_GPU:-}" ]] && { [[ "$FKB_TEST_GPU" == 1 ]]; return; }
+    compgen -G '/dev/dri/renderD*' >/dev/null
+}
 
 # ------------------------------------------------------- URI translation
 
@@ -405,6 +429,45 @@ cmd_check_apk() {
     validate_apk "$apk"
 }
 
+# Machine-readable state for the GUI: one key=value per line.
+cmd_status() {
+    local b=0 inst=0 run=0 init=0 cont=0
+    yn() { if "$@" >/dev/null 2>&1; then echo 1; else echo 0; fi; }
+    echo "version=$VERSION"
+    echo "arch=$(arch)"
+    echo "arm64=$(yn is_arm64)"
+    echo "model=$(machine_model)"
+    echo "apple_silicon=$(yn is_apple_silicon)"
+    echo "page_size=$(page_size)"
+    echo "gpu=$(yn has_gpu)"
+    echo "distro=$(distro_id)"
+    echo "init=$(init_system)"
+    echo "wayland=$(yn on_wayland)"
+    echo "backend=$(FKB_NO_LOG=1 pick_backend 2>/dev/null || echo "?")"
+    echo "sober=$(yn sober_installed)"
+    echo "zip_tool=$(yn have_zip_tool)"
+    if have waydroid; then
+        b=1
+        init="$(yn waydroid_initialized)"
+        cont="$(yn container_running)"
+        run="$(yn waydroid_session_running)"
+        [[ $run == 1 ]] && inst="$(yn roblox_installed_in_waydroid)"
+    fi
+    echo "waydroid=$b"
+    echo "binder=$(yn has_binder)"
+    echo "initialized=$init"
+    echo "container=$cont"
+    echo "session=$run"
+    # unknown (-1) when the session is off: we can't ask Android without booting it.
+    if [[ $run == 1 ]]; then echo "roblox=$inst"; else echo "roblox=-1"; fi
+    echo "links=$(yn links_registered)"
+    echo "hint_install=$(hint install)"
+    echo "hint_binder=$(hint binder)"
+    echo "hint_service=$(hint service)"
+    echo "hint_gpu=$(hint gpu)"
+    echo "hint_pages=$(hint pages)"
+}
+
 cmd_stop() {
     have waydroid || die "Waydroid is not installed."
     if waydroid_session_running; then waydroid session stop; fi
@@ -423,6 +486,7 @@ check() { # check <0|1> <label> [hint] [optional]
 try() { if "$@" >/dev/null 2>&1; then echo 0; else echo 1; fi; }
 
 has_binder() {
+    [[ -n "${FKB_TEST_BINDER:-}" ]] && { [[ "$FKB_TEST_BINDER" == 1 ]]; return; }
     [[ -e /dev/binder || -e /dev/binderfs ]] ||
         grep -q binder /proc/filesystems 2>/dev/null ||
         modinfo binder_linux >/dev/null 2>&1
@@ -476,6 +540,14 @@ hint() {
         zip:arch)   echo "sudo pacman -S unzip" ;;
         zip:gentoo) echo "sudo emerge app-arch/unzip" ;;
         zip:*)      echo "install unzip" ;;
+        gpu:*)
+            if is_apple_silicon; then echo "your Apple chip has no Linux GPU driver yet (Asahi supports M1/M2; newer chips such as the A18 Pro in the MacBook Neo are not there yet). Roblox needs one."
+            else echo "no GPU driver is loaded; Waydroid and Roblox need Mesa GPU acceleration"
+            fi ;;
+        pages:*)
+            if is_apple_silicon; then echo "Asahi kernels use 16K pages, but Android images expect 4K. Waydroid will likely fail unless your distro offers a 4K-page kernel."
+            else echo "Android images expect 4K pages; boot a 4K-page kernel"
+            fi ;;
         picker:arch)   echo "optional: sudo pacman -S zenity (GNOME) or kdialog (KDE) for a graphical APK picker" ;;
         picker:gentoo) echo "optional: emerge gnome-extra/zenity or kde-apps/kdialog for a graphical APK picker" ;;
         picker:*)      echo "optional: install zenity or kdialog for a graphical APK picker" ;;
@@ -490,8 +562,11 @@ cmd_doctor() {
     echo "Backend setting: $FKB_BACKEND -> $(FKB_NO_LOG=1 pick_backend 2>/dev/null || echo '?')"
     echo
 
-    echo "Architecture"
+    echo "Hardware"
+    echo "  Model: $(machine_model)"
     check "$(try is_arm64)" "64-bit ARM CPU ($(arch))" "FKB Launcher targets aarch64; it will still try to run"
+    check "$(try has_gpu)" "GPU acceleration (/dev/dri/renderD*)" "$(hint gpu)"
+    check "$(try page_size_ok)" "4K memory pages (kernel uses $(page_size))" "$(hint pages)"
     echo
 
     echo "Waydroid backend"
@@ -570,6 +645,7 @@ main() {
         -h|--help|help) usage ;;
         -V|--version)   echo "$APP_NAME $VERSION" ;;
         doctor)         cmd_doctor ;;
+        status)         cmd_status ;;
         install-apk)    shift; cmd_install_apk "${1:-}" ;;
         check-apk)      shift; cmd_check_apk "${1:-}" ;;
         stop)           cmd_stop ;;

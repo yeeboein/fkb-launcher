@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""FKB Launcher: GTK4 + libadwaita front end for the fkb-launcher script.
+
+The window never does Roblox work itself. It runs `fkb-launcher status`, `launch`,
+`install-apk` and `stop`, shows the result, and writes ~/.config/fkb-launcher/config.
+
+Needs: python3, PyGObject, GTK 4.10+, libadwaita 1.5+  (all packaged on Arch, Gentoo,
+Fedora Asahi Remix and Debian/Ubuntu).
+"""
+import os
+import re
+import shutil
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
+
+APP_ID = "org.fkb.Launcher"
+VERSION = "0.3.0"
+CONFIG = os.path.join(GLib.get_user_config_dir(), "fkb-launcher", "config")
+BACKENDS = [("auto", "Automatic"), ("waydroid", "Waydroid (Android Roblox)"), ("sober", "Sober")]
+
+CSS = b"""
+.fkb-logo { background: #3ddc97; color: #062b1c; border-radius: 22px; font-weight: 800;
+            font-size: 28px; min-width: 88px; min-height: 88px; }
+.hero-title { font-size: 26px; font-weight: 800; }
+"""
+
+
+def find_engine():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for cand in (os.path.join(here, "fkb-launcher"), shutil.which("fkb-launcher")):
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+ENGINE = find_engine()
+
+
+# ------------------------------------------------------------------ config file
+def read_config():
+    out = {}
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            for raw in f:
+                m = re.match(r"\s*(FKB_[A-Z_]+)=(.*)$", raw)
+                if m:
+                    out[m.group(1)] = m.group(2).strip().strip('"')
+    except OSError:
+        pass
+    return out
+
+
+def write_config(updates):
+    """Update KEY=VALUE lines in place, keeping comments and unknown lines."""
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = ["# Written by FKB Launcher"]
+    left = dict(updates)
+    for i, raw in enumerate(lines):
+        m = re.match(r"\s*(FKB_[A-Z_]+)=", raw)
+        if m and m.group(1) in left:
+            lines[i] = f"{m.group(1)}={left.pop(m.group(1))}"
+    lines += [f"{k}={v}" for k, v in left.items()]
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ------------------------------------------------------------------ engine runner
+def run_engine(args, on_line, on_done):
+    """Run fkb-launcher, streaming merged stdout/stderr. Never blocks the UI."""
+    if not ENGINE:
+        on_line("error: the fkb-launcher script was not found next to this app or in PATH")
+        on_done(127)
+        return
+    env = dict(os.environ, FKB_NO_GUI="1")
+    launcher = Gio.SubprocessLauncher.new(
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+    launcher.set_environ([f"{k}={v}" for k, v in env.items()])
+    try:
+        proc = launcher.spawnv([ENGINE] + list(args))
+    except GLib.Error as e:
+        on_line(f"error: {e.message}")
+        on_done(127)
+        return
+    stream = Gio.DataInputStream.new(proc.get_stdout_pipe())
+
+    def finished(p, res):
+        try:
+            p.wait_finish(res)
+            code = p.get_exit_status() if p.get_if_exited() else 1
+        except GLib.Error:
+            code = 1
+        on_done(code)
+
+    def got_line(s, res):
+        try:
+            line, _ = s.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:
+            proc.wait_async(None, finished)
+            return
+        on_line(line)
+        s.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
+
+    stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
+
+
+def cap(text):
+    """Hints from the engine start lowercase; show them as sentences."""
+    return text[:1].upper() + text[1:] if text else text
+
+
+def make_page(*groups):
+    """Scrolling, centred column (what Adw.PreferencesPage does, with a width we control)."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24, margin_top=24, margin_bottom=32,
+                  margin_start=12, margin_end=12)
+    for g in groups:
+        box.append(g)
+    # Adw.Clamp hands the child no more than its natural width. Rows with short text have a
+    # small one, so add an invisible spacer whose natural width is large but whose minimum
+    # is tiny (ellipsized): the column then fills up to the clamp maximum, and still shrinks.
+    box.append(Gtk.Label(label="", width_chars=62, ellipsize=Pango.EllipsizeMode.END,
+                         height_request=0, opacity=0, can_target=False, can_focus=False))
+    clamp = Adw.Clamp(maximum_size=620, tightening_threshold=480, child=box)
+    return Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, child=clamp)
+
+
+# ------------------------------------------------------------------ window
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="FKB Launcher", default_width=900, default_height=800)
+        self.st = {}
+        self.busy = False
+        self.setup_rows = []
+        self.log_lines = []
+
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.stack = Adw.ViewStack()
+        header.set_title_widget(Adw.ViewSwitcher(policy=Adw.ViewSwitcherPolicy.WIDE, stack=self.stack))
+
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Check again (Ctrl+R)")
+        refresh.connect("clicked", lambda *_: self.refresh())
+        header.pack_start(refresh)
+        menu = Gio.Menu()
+        menu.append("Stop Waydroid session", "app.stop")
+        menu.append("About FKB Launcher", "app.about")
+        menu.append("Quit", "app.quit")
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                       primary=True, tooltip_text="Main menu"))
+
+        self.banner = Adw.Banner.new("")
+        self.banner.set_button_label("Open Setup")
+        self.banner.connect("button-clicked", lambda *_: self.stack.set_visible_child_name("setup"))
+
+        self.stack.add_titled_with_icon(self.build_play(), "play", "Play", "media-playback-start-symbolic")
+        self.stack.add_titled_with_icon(self.build_setup(), "setup", "Setup", "emblem-system-symbolic")
+        self.stack.add_titled_with_icon(self.build_settings(), "settings", "Settings", "preferences-system-symbolic")
+        self.stack.add_titled_with_icon(self.build_log(), "log", "Log", "utilities-terminal-symbolic")
+
+        tv.add_top_bar(header)
+        tv.add_top_bar(self.banner)
+        tv.set_content(self.stack)
+        self.toasts.set_child(tv)
+        self.set_content(self.toasts)
+        self.refresh()
+        self.apply_start_options()
+
+    def apply_start_options(self):
+        """FKB_GUI_PAGE=play|setup|settings|log opens that tab first (used for screenshots and shortcuts)."""
+        page = os.environ.get("FKB_GUI_PAGE", "")
+        if page and self.stack.get_child_by_name(page):
+            self.stack.set_visible_child_name(page)
+
+    # ---------------------------------------------------------------- Play page
+    def build_play(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, halign=Gtk.Align.CENTER,
+                      margin_top=18, margin_bottom=10)
+        logo = Gtk.Label(label="FKB", css_classes=["fkb-logo"], halign=Gtk.Align.CENTER)
+        self.hero_title = Gtk.Label(css_classes=["hero-title"], margin_top=8)
+        self.hero_sub = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=52,
+                                  css_classes=["dim-label"])
+        self.play_btn = Gtk.Button(label="Play Roblox", halign=Gtk.Align.CENTER, margin_top=10,
+                                   css_classes=["suggested-action", "pill"])
+        self.play_btn.connect("clicked", lambda *_: self.on_play())
+        self.busy_box = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER, visible=False, margin_top=6)
+        self.busy_box.append(Gtk.Spinner(spinning=True))
+        self.busy_label = Gtk.Label(css_classes=["dim-label"])
+        self.busy_box.append(self.busy_label)
+        for w in (logo, self.hero_title, self.hero_sub, self.play_btn, self.busy_box):
+            box.append(w)
+        hero = box
+
+        join = Adw.PreferencesGroup(title="Join a game directly",
+                                    description="Optional. Paste a roblox.com game link, a private-server link or a place ID "
+                                                "and the Roblox app opens straight into it.")
+        self.link_row = Adw.EntryRow(title="Game link or place ID")
+        self.link_row.connect("entry-activated", lambda *_: self.on_join())
+        self.join_btn = Gtk.Button(label="Join", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+        self.join_btn.connect("clicked", lambda *_: self.on_join())
+        self.link_row.add_suffix(self.join_btn)
+        join.add(self.link_row)
+
+        apk = Adw.PreferencesGroup(title="Roblox app",
+                                   description="FKB Launcher never downloads Roblox. Choose your own "
+                                               "64-bit ARM (arm64-v8a) Roblox .apk. It is checked before it is installed.")
+        self.apk_row = Adw.ActionRow(title="Roblox for Android")
+        self.apk_btn = Gtk.Button(label="Choose APK…", valign=Gtk.Align.CENTER)
+        self.apk_btn.connect("clicked", lambda *_: self.choose_apk(launch_after=False))
+        self.apk_row.add_suffix(self.apk_btn)
+        apk.add(self.apk_row)
+        return make_page(hero, join, apk)
+
+    # ---------------------------------------------------------------- Setup page
+    def build_setup(self):
+        self.g_machine = Adw.PreferencesGroup(title="This computer")
+        self.g_waydroid = Adw.PreferencesGroup(title="Waydroid (runs Android apps)")
+        self.g_roblox = Adw.PreferencesGroup(title="Roblox and links")
+        return make_page(self.g_machine, self.g_waydroid, self.g_roblox)
+
+    def add_row(self, group, title, state, sub="", button=None):
+        """state: ok | bad | warn | info"""
+        icon, css = {"ok": ("emblem-ok-symbolic", "success"), "bad": ("dialog-error-symbolic", "error"),
+                     "warn": ("dialog-warning-symbolic", "warning"),
+                     "info": ("dialog-information-symbolic", "dim-label")}[state]
+        row = Adw.ActionRow(title=title, subtitle=sub, subtitle_lines=0)
+        row.add_prefix(Gtk.Image(icon_name=icon, css_classes=[css]))
+        if button:
+            label, cb = button
+            b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: cb())
+            row.add_suffix(b)
+        group.add(row)
+        self.setup_rows.append((group, row))
+
+    def fill_setup(self):
+        s = self.st
+        for group, row in self.setup_rows:
+            group.remove(row)
+        self.setup_rows = []
+        flag = lambda k: s.get(k) == "1"  # noqa: E731
+        m, w, r = self.g_machine, self.g_waydroid, self.g_roblox
+
+        self.add_row(m, "Model", "info", s.get("model", "unknown"))
+        self.add_row(m, "64-bit ARM processor", "ok" if flag("arm64") else "warn",
+                     s.get("arch", ""), None)
+        if flag("gpu"):
+            self.add_row(m, "Graphics acceleration", "ok", "A GPU driver is loaded")
+        else:
+            self.add_row(m, "Graphics acceleration", "bad", cap(s.get("hint_gpu", "")))
+        if s.get("page_size") == "4096":
+            self.add_row(m, "Memory page size", "ok", "4K pages, as Android expects")
+        else:
+            self.add_row(m, "Memory page size", "warn", f"{int(s.get('page_size', '0') or 0) // 1024}K pages. " + cap(s.get("hint_pages", "")))
+
+        if not flag("waydroid"):
+            self.add_row(w, "Waydroid installed", "bad", cap(s.get("hint_install", "")))
+        else:
+            self.add_row(w, "Waydroid installed", "ok")
+            self.add_row(w, "Kernel binder support", "ok" if flag("binder") else "bad",
+                         "" if flag("binder") else cap(s.get("hint_binder", "")))
+            self.add_row(w, "Waydroid initialized", "ok" if flag("initialized") else "bad",
+                         "" if flag("initialized") else "Run: sudo waydroid init")
+            if flag("container"):
+                self.add_row(w, "Container running", "ok")
+            else:
+                self.add_row(w, "Container running", "info", "Starts automatically when you press Play. " + (
+                    "" if s.get("init") == "systemd" else cap(s.get("hint_service", ""))))
+        self.add_row(w, "Wayland session", "ok" if flag("wayland") else "warn",
+                     "" if flag("wayland") else "Waydroid needs Wayland. On X11, run it inside cage or weston.")
+
+        rb = s.get("roblox", "-1")
+        if rb == "1":
+            self.add_row(r, "Roblox app installed", "ok")
+        elif rb == "0":
+            self.add_row(r, "Roblox app installed", "bad", "Choose your arm64-v8a Roblox APK.",
+                         ("Choose APK…", lambda: self.choose_apk(launch_after=False)))
+        else:
+            self.add_row(r, "Roblox app installed", "info", "Checked once the Waydroid session is running.")
+        self.add_row(r, "Can inspect APK files", "ok" if flag("zip_tool") else "bad",
+                     "" if flag("zip_tool") else "Install unzip (or bsdtar / python3).")
+        self.add_row(r, "Website Play button opens FKB Launcher", "ok" if flag("links") else "warn",
+                     "" if flag("links") else "Roblox links are not registered with FKB Launcher yet.",
+                     None if flag("links") else ("Fix", self.register_links))
+
+    # ---------------------------------------------------------------- Settings page
+    def build_settings(self):
+        conf = read_config()
+        g = Adw.PreferencesGroup(title="Launcher", description="Saved to ~/.config/fkb-launcher/config")
+
+        self.backend_row = Adw.ComboRow(title="Roblox backend",
+                                        subtitle="Automatic uses Sober if it is installed, otherwise Waydroid")
+        self.backend_row.set_model(Gtk.StringList.new([label for _, label in BACKENDS]))
+        keys = [k for k, _ in BACKENDS]
+        self.backend_row.set_selected(keys.index(conf.get("FKB_BACKEND", "auto")) if conf.get("FKB_BACKEND", "auto") in keys else 0)
+        self.backend_row.connect("notify::selected", lambda r, _p: self.save({"FKB_BACKEND": keys[r.get_selected()]}))
+        g.add(self.backend_row)
+
+        self.fullui_row = Adw.SwitchRow(title="Show the full Android desktop",
+                                        subtitle="Instead of only the Roblox window")
+        self.fullui_row.set_active(conf.get("FKB_WAYDROID_FULL_UI", "0") == "1")
+        self.fullui_row.connect("notify::active", lambda r, _p: self.save({"FKB_WAYDROID_FULL_UI": "1" if r.get_active() else "0"}))
+        g.add(self.fullui_row)
+
+        self.timeout_row = Adw.SpinRow.new_with_range(10, 300, 5)
+        self.timeout_row.set_title("Waydroid start timeout")
+        self.timeout_row.set_subtitle("Seconds to wait for Android to boot")
+        self.timeout_row.set_value(int(conf.get("FKB_SESSION_TIMEOUT", "60") or 60))
+        self.timeout_row.connect("notify::value", lambda r, _p: self.save({"FKB_SESSION_TIMEOUT": str(int(r.get_value()))}))
+        g.add(self.timeout_row)
+
+        acct = Adw.PreferencesGroup(title="Roblox account",
+                                    description="You sign in inside the Roblox app itself. FKB Launcher never asks for, "
+                                                "sees or stores your password.")
+        acct_row = Adw.ActionRow(title="Sign in or switch account",
+                                 subtitle="Opens Roblox, where its own sign-in screen appears")
+        acct_btn = Gtk.Button(label="Open Roblox", valign=Gtk.Align.CENTER)
+        acct_btn.connect("clicked", lambda *_: self.on_play())
+        acct_row.add_suffix(acct_btn)
+        acct.add(acct_row)
+
+        about = Adw.PreferencesGroup(title="About")
+        about.add(Adw.ActionRow(title="Version", subtitle=VERSION))
+        about.add(Adw.ActionRow(title="Engine", subtitle=ENGINE or "not found"))
+        about.add(Adw.ActionRow(title="Not affiliated with Roblox Corporation"))
+        return make_page(g, acct, about)
+
+    def save(self, updates):
+        try:
+            write_config(updates)
+            self.toasts.add_toast(Adw.Toast.new("Saved"))
+            self.refresh()
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast.new(f"Couldn't save settings: {e.strerror}"))
+
+    # ---------------------------------------------------------------- Log page
+    def build_log(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=12,
+                      margin_start=12, margin_end=12)
+        self.log_buf = Gtk.TextBuffer()
+        view = Gtk.TextView(buffer=self.log_buf, editable=False, cursor_visible=False, monospace=True,
+                            wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=8, bottom_margin=8,
+                            left_margin=10, right_margin=10, css_classes=["card"])
+        self.log_view = view
+        sc = Gtk.ScrolledWindow(vexpand=True, child=view)
+        bar = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        copy = Gtk.Button(label="Copy")
+        copy.connect("clicked", lambda *_: (self.get_clipboard().set("\n".join(self.log_lines)),
+                                            self.toasts.add_toast(Adw.Toast.new("Log copied"))))
+        clear = Gtk.Button(label="Clear")
+        clear.connect("clicked", lambda *_: (self.log_buf.set_text(""), self.log_lines.clear()))
+        bar.append(copy)
+        bar.append(clear)
+        box.append(sc)
+        box.append(bar)
+        return box
+
+    def log(self, line):
+        self.log_lines.append(line)
+        end = self.log_buf.get_end_iter()
+        self.log_buf.insert(end, line + "\n")
+        mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
+        self.log_view.scroll_to_mark(mark, 0, False, 0, 0)
+
+    # ---------------------------------------------------------------- state
+    def refresh(self):
+        lines = []
+
+        def done(_code):
+            self.st = dict(l.split("=", 1) for l in lines if re.match(r"^[a-z0-9_]+=", l))
+            self.update_ui()
+
+        run_engine(["status"], lines.append, done)
+
+    def blockers(self):
+        s, b, w = self.st, [], []
+        flag = lambda k: s.get(k) == "1"  # noqa: E731
+        if not s:
+            return b, w
+        if s.get("backend") != "sober":
+            if not flag("waydroid"):
+                b.append(("Waydroid isn't installed", cap(s.get("hint_install", ""))))
+            elif not flag("binder"):
+                b.append(("Your kernel has no binder support", cap(s.get("hint_binder", ""))))
+            elif not flag("initialized"):
+                b.append(("Waydroid isn't initialized", "Run: sudo waydroid init"))
+        if flag("apple_silicon") and not flag("gpu"):
+            b.append(("No GPU driver for this Apple chip", cap(s.get("hint_gpu", ""))))
+        if not flag("arm64"):
+            w.append(("This isn't a 64-bit ARM machine", "FKB Launcher is built for aarch64."))
+        if s.get("page_size") not in (None, "4096"):
+            w.append((f"This kernel uses {int(s.get('page_size', '0') or 0) // 1024}K memory pages", cap(s.get("hint_pages", ""))))
+        return b, w
+
+    def update_ui(self):
+        s = self.st
+        blockers, warnings = self.blockers()
+        rb = s.get("roblox", "-1")
+
+        if blockers:
+            self.banner.set_title(blockers[0][0])
+            self.banner.set_revealed(True)
+        elif warnings:
+            self.banner.set_title(warnings[0][0] + ". " + warnings[0][1])
+            self.banner.set_revealed(True)
+        else:
+            self.banner.set_revealed(False)
+
+        if blockers:
+            self.hero_title.set_label("Setup needed")
+            self.hero_sub.set_label(f"{blockers[0][0]}. {cap(blockers[0][1])}" if blockers[0][1] else blockers[0][0])
+            self.play_btn.set_label("Try anyway")
+            self.play_btn.remove_css_class("suggested-action")
+        else:
+            self.play_btn.add_css_class("suggested-action")
+            if rb == "0":
+                self.hero_title.set_label("One last step")
+                self.hero_sub.set_label("Choose your 64-bit ARM Roblox APK to finish setting up.")
+                self.play_btn.set_label("Choose Roblox APK…")
+            else:
+                self.hero_title.set_label("Ready to play")
+                self.hero_sub.set_label("Roblox is installed. Press Play to open it." if rb == "1" else
+                                        "Opens the full Roblox app in its own window. Sign-in, friends, search and games all happen there.")
+                self.play_btn.set_label("Play Roblox")
+
+        if rb == "1":
+            self.apk_row.set_subtitle("Installed in Waydroid")
+            self.apk_btn.set_label("Replace APK…")
+        elif rb == "0":
+            self.apk_row.set_subtitle("Not installed yet")
+            self.apk_btn.set_label("Choose APK…")
+        else:
+            self.apk_row.set_subtitle("Installed state is checked once Waydroid is running")
+            self.apk_btn.set_label("Choose APK…")
+        self.apk_row.set_visible(s.get("backend") != "sober")
+        self.set_busy(self.busy, self.busy_label.get_label())
+        self.fill_setup()
+
+    def set_busy(self, busy, text=""):
+        self.busy = busy
+        self.busy_box.set_visible(busy)
+        self.busy_label.set_label(text)
+        for w in (self.play_btn, self.join_btn, self.apk_btn, self.link_row):
+            w.set_sensitive(not busy)
+
+    # ---------------------------------------------------------------- actions
+    def run(self, args, label, done):
+        lines = []
+        self.set_busy(True, label)
+        self.log("$ fkb-launcher " + " ".join(args))
+
+        def line(l):
+            lines.append(l)
+            self.log(l)
+
+        def finish(code):
+            self.set_busy(False)
+            done(code, lines)
+
+        run_engine(args, line, finish)
+
+    def on_play(self, link=None):
+        if self.st.get("roblox") == "0" and self.st.get("backend") != "sober":
+            self.choose_apk(launch_after=True, link=link)
+        else:
+            self.launch(link)
+
+    def on_join(self):
+        text = self.link_row.get_text().strip()
+        if not text:
+            self.toasts.add_toast(Adw.Toast.new("Paste a game link or place ID first"))
+            return
+        if text.isdigit():
+            text = f"https://www.roblox.com/games/{text}"
+        self.on_play(link=text)
+
+    def launch(self, link=None):
+        args = ["launch"] + ([link] if link else [])
+
+        def done(code, lines):
+            text = "\n".join(lines)
+            if code != 0 and "Roblox is not installed" in text:
+                self.choose_apk(launch_after=True, link=link)
+                return
+            if code != 0:
+                self.show_error("Couldn't start Roblox", lines)
+            else:
+                self.toasts.add_toast(Adw.Toast.new("Roblox is starting"))
+            self.refresh()
+
+        self.run(args, "Starting Roblox…", done)
+
+    def choose_apk(self, launch_after, link=None):
+        dlg = Gtk.FileDialog(title="Select a 64-bit ARM (arm64-v8a) Roblox APK")
+        flt = Gtk.FileFilter()
+        flt.set_name("Android APK (*.apk)")
+        flt.add_suffix("apk")
+        flt.add_suffix("APK")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(flt)
+        dlg.set_filters(filters)
+        dlg.set_default_filter(flt)
+        dl = os.path.expanduser("~/Downloads")
+        if os.path.isdir(dl):
+            dlg.set_initial_folder(Gio.File.new_for_path(dl))
+
+        def chosen(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return  # cancelled
+            self.install(f.get_path(), launch_after, link)
+
+        dlg.open(self, None, chosen)
+
+    def install(self, path, launch_after, link):
+        def done(code, lines):
+            if code != 0:
+                self.show_error("That APK can't be used", lines)
+            elif launch_after:
+                self.launch(link)
+                return
+            else:
+                self.toasts.add_toast(Adw.Toast.new("Roblox installed"))
+            self.refresh()
+
+        self.run(["install-apk", path], "Checking and installing…", done)
+
+    def show_error(self, heading, lines):
+        msg = ""
+        for l in reversed(lines):
+            m = re.search(r"error: (.*)$", l)
+            if m:
+                msg = m.group(1)
+                break
+        d = Adw.AlertDialog.new(heading, msg or "Something went wrong. The Log tab has the details.")
+        d.add_response("log", "Show Log")
+        d.add_response("close", "Close")
+        d.set_default_response("close")
+        d.set_close_response("close")
+        d.connect("response", lambda _d, r: self.stack.set_visible_child_name("log") if r == "log" else None)
+        d.present(self)
+        self.refresh()
+
+    def register_links(self):
+        for scheme in ("roblox-player", "roblox"):
+            Gio.Subprocess.new(["xdg-mime", "default", "fkb-launcher.desktop", f"x-scheme-handler/{scheme}"],
+                               Gio.SubprocessFlags.NONE)
+        GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
+
+    def stop_waydroid(self):
+        self.run(["stop"], "Stopping Waydroid…",
+                 lambda code, lines: (self.toasts.add_toast(Adw.Toast.new("Waydroid stopped" if code == 0 else "Couldn't stop Waydroid")),
+                                      self.refresh()))
+
+
+# ------------------------------------------------------------------ application
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.win = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            __import__("gi.repository.Gdk", fromlist=["Gdk"]).Display.get_default(), css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for name, cb, accel in (("stop", lambda *_: self.window().stop_waydroid(), None),
+                                ("about", self.about, None),
+                                ("refresh", lambda *_: self.window().refresh(), "<primary>r"),
+                                ("quit", lambda *_: self.quit(), "<primary>q")):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            self.add_action(act)
+            if accel:
+                self.set_accels_for_action(f"app.{name}", [accel])
+
+    def window(self):
+        if not self.win:
+            self.win = Window(self)
+        return self.win
+
+    def do_activate(self):
+        self.window().present()
+
+    def do_open(self, files, _n, _hint):
+        # fkb-launcher-gui roblox-player:... -> window opens and joins
+        self.window().present()
+        for f in files:
+            self.win.on_play(link=f.get_uri())
+            break
+
+    def about(self, *_):
+        d = Adw.AboutDialog(application_name="FKB Launcher", version=VERSION,
+                            developer_name="FKB Launcher", application_icon=APP_ID,
+                            comments="Roblox launcher for Linux ARM64.\nNot affiliated with Roblox Corporation.")
+        d.present(self.window())
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

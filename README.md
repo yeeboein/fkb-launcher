@@ -3,6 +3,14 @@
 A Roblox launcher for **Linux on 64-bit ARM (aarch64)**: Raspberry Pi 5, Rockchip RK3588 boards,
 Snapdragon X laptops, Asahi Linux on Apple Silicon, and similar.
 
+## What you get
+
+- **A window** (`fkb-launcher-gui`, GTK 4 + libadwaita): a Play button, a box to join a game from a link,
+  a Setup checklist for your machine, Settings, and a Log. It is a thin launcher, like
+  [Sober](https://vinegarhq.org/Sober/): it opens the **full Roblox app**, and sign-in, friends, search and
+  games all happen inside that app. FKB Launcher never sees your password.
+- **A command line** (`fkb-launcher`) that does the same work, for scripts and terminals.
+
 ## How it works
 
 Roblox has no Linux client. Its Windows client won't run under Wine, Box64 or FEX either,
@@ -124,10 +132,25 @@ The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
   NVIDIA GPUs are not supported by Waydroid.
 - On X11, run Waydroid inside a nested Wayland compositor such as `cage` or `weston`.
 
-## UI preview
+## Screenshots
 
-Open [`docs/preview.html`](docs/preview.html) in a browser to see the app-menu entry, the APK picker, link
-handling and `doctor` reports. It is a simulation: FKB Launcher itself is a command-line tool.
+[`docs/preview.html`](docs/preview.html) shows the real window, rendered from the actual app. The
+"MacBook Neo" shots are the app run against a simulated Neo; see below for why that machine can't run it yet.
+
+The window needs `python3`, PyGObject, GTK 4.10+ and libadwaita 1.5+:
+
+| Distro | Packages |
+|---|---|
+| Arch / Arch Linux ARM | `python-gobject gtk4 libadwaita` |
+| Gentoo | `dev-python/pygobject gui-libs/gtk gui-libs/libadwaita` |
+| Fedora Asahi Remix | `python3-gobject gtk4 libadwaita` |
+| Debian / Ubuntu | `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1` |
+
+## MacBook Neo
+
+The Neo uses Apple's A18 Pro. Under macOS, install Roblox's own Mac app. Under Linux, support for that chip is
+only starting (basic boot, no GPU driver yet), and Asahi kernels use 16K memory pages while Android images
+expect 4K. FKB Launcher's Setup page checks both and says so instead of failing mysteriously.
 
 ## Development
 

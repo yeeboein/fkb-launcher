@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=FKB Launcher
+GenericName=Roblox Launcher
+Comment=Open the full Roblox app on Linux ARM64
+Exec=fkb-launcher-gui
+Icon=org.fkb.Launcher
+Terminal=false
+Categories=Game;
+Keywords=roblox;game;launcher;
+StartupNotify=true
+StartupWMClass=org.fkb.Launcher
+Actions=Play;ChooseApk;Stop;
+
+[Desktop Action Play]
+Name=Play Roblox now
+Exec=fkb-launcher
+
+[Desktop Action ChooseApk]
+Name=Choose Roblox APK…
+Exec=fkb-launcher install-apk
+
+[Desktop Action Stop]
+Name=Stop Waydroid session
+Exec=fkb-launcher stop
