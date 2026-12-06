@@ -9,3 +9,6 @@ FKB_WAYDROID_FULL_UI=0
 
 # Seconds to wait for the Waydroid session to boot
 FKB_SESSION_TIMEOUT=60
+
+# 1 = always ask for the Roblox APK path in the terminal instead of a file picker
+FKB_NO_GUI=0

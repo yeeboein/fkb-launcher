@@ -20,39 +20,107 @@ eq "private server" "roblox://placeId=99&linkCode=AbC123" "$(uri 'https://www.ro
 eq "bare roblox link passthrough" "roblox://navigation/home" "$(uri 'roblox://navigation/home')"
 eq "unknown link" "" "$(uri 'https://example.com/')"
 
-# ---- launch flow against a fake waydroid
+# ---- fake system: waydroid, systemctl, pgrep, flatpak
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/home"
+mkdir -p "$tmp/bin" "$tmp/home" "$tmp/state" "$tmp/apks"
 cat >"$tmp/bin/waydroid" <<'FAKE'
 #!/usr/bin/env bash
-echo "waydroid $*" >>"$FAKE_LOG"
-case "$1 ${2:-}" in
-  "status ") printf 'Session:\tRUNNING\nContainer:\tRUNNING\n' ;;
-  "app list") printf 'Name: Roblox\npackageName: com.roblox.client\n' ;;
+echo "waydroid $*" >>"$FAKE_STATE/log"
+case "$*" in
+  status)           printf 'Session:\tRUNNING\nVendor type:\tMAINLINE\n' ;;
+  "app list")       [[ -e "$FAKE_STATE/installed" ]] && printf 'Name: Roblox\npackageName: com.roblox.client\n' ;;
+  "app install "*)  touch "$FAKE_STATE/installed" ;;
+  "-w container start") touch "$FAKE_STATE/container" ;;
 esac
+exit 0
 FAKE
 printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/systemctl"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ -e "$FAKE_STATE/container" ]\n' >"$tmp/bin/pgrep"
 printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/flatpak"   # Sober not installed
 chmod +x "$tmp/bin/"*
-run() { HOME="$tmp/home" PATH="$tmp/bin:$PATH" FAKE_LOG="$tmp/log" FKB_NO_LOG=1 "$launcher" "$@" 2>/dev/null; }
+run() { HOME="$tmp/home" PATH="$tmp/bin:$PATH" FAKE_STATE="$tmp/state" FKB_NO_LOG=1 FKB_NO_GUI=1 \
+        FKB_INIT="${FKB_INIT:-systemd}" "$launcher" "$@" </dev/null 2>"$tmp/err"; }
+reset() { rm -f "$tmp/state/"*; : >"$tmp/state/log"; }
+err() { cat "$tmp/err"; }
 
-: >"$tmp/log"; run 'https://www.roblox.com/games/555/Foo'
-eq "join via intent" "waydroid app intent android.intent.action.VIEW roblox://placeId=555" "$(grep 'app intent' "$tmp/log")"
+# ---- fake APKs (zip files with a manifest naming the package in UTF-16, like real ones)
+mkapk() { # mkapk <out> <package> <abi...>
+    python3 -I - "$@" <<'PY'
+import sys, zipfile
+out, pkg, *abis = sys.argv[1:]
+with zipfile.ZipFile(out, "w") as z:
+    z.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00" + pkg.encode("utf-16-le") + b"\x00\x00")
+    z.writestr("classes.dex", b"dex\n035\x00")
+    for abi in abis:
+        z.writestr(f"lib/{abi}/libroblox.so", b"\x7fELF")
+PY
+}
+mkapk "$tmp/apks/roblox-arm64.apk"  com.roblox.client arm64-v8a
+mkapk "$tmp/apks/roblox-univ.apk"   com.roblox.client arm64-v8a armeabi-v7a x86_64
+mkapk "$tmp/apks/roblox-armv7.apk"  com.roblox.client armeabi-v7a
+mkapk "$tmp/apks/roblox-x86.apk"    com.roblox.client x86_64
+mkapk "$tmp/apks/roblox-base.apk"   com.roblox.client
+mkapk "$tmp/apks/other-arm64.apk"   com.example.game  arm64-v8a
+cp "$tmp/apks/roblox-arm64.apk" "$tmp/apks/roblox.xapk"
+echo "not a zip" >"$tmp/apks/broken.apk"
 
-: >"$tmp/log"; run
-eq "plain launch" "waydroid app launch com.roblox.client" "$(grep 'app launch' "$tmp/log")"
+run check-apk "$tmp/apks/roblox-arm64.apk"; eq "arm64 APK accepted" 0 $?
+run check-apk "$tmp/apks/roblox-univ.apk";  eq "universal APK accepted" 0 $?
+run check-apk "$tmp/apks/roblox-armv7.apk"; eq "32-bit ARM APK rejected" 1 $?
+grep -q 'not a 64-bit ARM build (it contains: armeabi-v7a)' "$tmp/err"; eq "armv7 reason" 0 $?
+run check-apk "$tmp/apks/roblox-x86.apk";   eq "x86_64 APK rejected" 1 $?
+run check-apk "$tmp/apks/roblox-base.apk";  eq "split base APK rejected" 1 $?
+run check-apk "$tmp/apks/other-arm64.apk";  eq "non-Roblox APK rejected" 1 $?
+FKB_FORCE=1 run check-apk "$tmp/apks/other-arm64.apk"; eq "FKB_FORCE allows non-Roblox" 0 $?
+run check-apk "$tmp/apks/roblox.xapk";      eq "bundle rejected" 1 $?
+run check-apk "$tmp/apks/broken.apk";       eq "broken zip rejected" 1 $?
+run check-apk "$tmp/apks/missing.apk";      eq "missing file rejected" 1 $?
 
-# config file selects backend; env var overrides config
+# ---- install + launch
+reset; run install-apk "$tmp/apks/roblox-armv7.apk"
+eq "wrong APK never reaches waydroid" "" "$(grep 'app install' "$tmp/state/log")"
+
+reset; run install-apk "$tmp/apks/roblox-arm64.apk"
+eq "install-apk installs" "waydroid app install $tmp/apks/roblox-arm64.apk" "$(grep 'app install' "$tmp/state/log")"
+
+reset; run
+eq "launch without Roblox and no terminal/picker fails" 1 $?
+grep -q "Run 'fkb-launcher install-apk'" "$tmp/err"; eq "tells user how to pick an APK" 0 $?
+eq "no download attempted" "" "$(grep -Ei 'curl|wget|http' "$tmp/state/log")"
+
+reset; touch "$tmp/state/installed"
+run 'https://www.roblox.com/games/555/Foo'
+eq "join via intent" "waydroid app intent android.intent.action.VIEW roblox://placeId=555" "$(grep 'app intent' "$tmp/state/log")"
+
+reset; touch "$tmp/state/installed"; run
+eq "plain launch" "waydroid app launch com.roblox.client" "$(grep 'app launch' "$tmp/state/log")"
+
+# Gentoo/OpenRC without an init script, or any other init: starts the container manager itself
+reset; touch "$tmp/state/installed"; FKB_INIT=openrc run; eq "openrc fallback launch ok" 0 $?
+grep -q 'waydroid -w container start' "$tmp/state/log"; eq "openrc fallback starts container" 0 $?
+reset; touch "$tmp/state/installed"; FKB_INIT=other run; eq "no-init fallback launch ok" 0 $?
+
+# ---- config file
 mkdir -p "$tmp/home/.config/fkb-launcher"
 echo 'FKB_BACKEND=sober' >"$tmp/home/.config/fkb-launcher/config"
-run; eq "config backend=sober errors when Sober missing" "1" "$?"
-: >"$tmp/log"; FKB_BACKEND=waydroid run
-eq "env overrides config" "waydroid app launch com.roblox.client" "$(grep 'app launch' "$tmp/log")"
+reset; run; eq "config backend=sober errors when Sober missing" 1 $?
+reset; touch "$tmp/state/installed"; FKB_BACKEND=waydroid run
+eq "env overrides config" "waydroid app launch com.roblox.client" "$(grep 'app launch' "$tmp/state/log")"
 # shellcheck disable=SC2016
 echo 'FKB_BACKEND=$(touch '"$tmp"'/pwned)' >"$tmp/home/.config/fkb-launcher/config"
 run >/dev/null; eq "config is not executed" "no" "$([[ -e $tmp/pwned ]] && echo yes || echo no)"
+rm "$tmp/home/.config/fkb-launcher/config"
 
-run doctor >/dev/null; eq "doctor exits 0" "0" "$?"
+run doctor >/dev/null; eq "doctor exits 0" 0 $?
+for d in arch gentoo; do
+    out="$(FKB_INIT=openrc HOME="$tmp/home" PATH="$tmp/bin:$PATH" FAKE_STATE="$tmp/state" FKB_NO_LOG=1 \
+           bash -c 'D=$2; source "$1"; distro_id() { echo "$D"; }; hint install; hint binder' _ "$launcher" "$d")"
+    case $d in
+      arch)   [[ "$out" == *AUR* && "$out" == *linux-zen* ]]; eq "arch hints" 0 $? ;;
+      gentoo) [[ "$out" == *GURU* && "$out" == *CONFIG_ANDROID_BINDERFS* ]]; eq "gentoo hints" 0 $? ;;
+    esac
+done
 
 echo "passed: $pass  failed: $fail"
 (( fail == 0 ))

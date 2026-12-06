@@ -10,7 +10,11 @@ Categories=Game;
 Keywords=roblox;game;launcher;
 MimeType=x-scheme-handler/roblox;x-scheme-handler/roblox-player;
 StartupNotify=true
-Actions=Doctor;StopWaydroid;
+Actions=ChooseApk;Doctor;StopWaydroid;
+
+[Desktop Action ChooseApk]
+Name=Choose Roblox APK…
+Exec=fkb-launcher install-apk
 
 [Desktop Action Doctor]
 Name=Check setup

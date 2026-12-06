@@ -12,44 +12,89 @@ ARM64 builds, so FKB Launcher runs it in [Waydroid](https://waydro.id) and handl
 - starts the Waydroid container and session when needed
 - opens Roblox, or joins a game straight from a website link
 - registers as the handler for `roblox-player:` / `roblox:` links, so the website's **Play** button works
+- asks **you** for a 64-bit ARM Roblox APK the first time, and checks it before installing.
+  FKB Launcher never downloads Roblox.
 - uses [Sober](https://vinegarhq.org/Sober/) if it is installed and runnable (backend `auto`)
 
 ## Requirements
 
 - An aarch64 Linux machine on a **Wayland** session (GNOME, KDE Plasma, Sway, …)
-- A kernel with binder support (`binder_linux` module or binderfs). Most distro kernels have it.
-  Some vendor/board kernels don't; `fkb-launcher doctor` will tell you.
-- Waydroid: see https://docs.waydro.id/usage/install-on-desktops
+- A kernel with binder support (`binder_linux` module or binderfs). `fkb-launcher doctor` checks this.
+- Waydroid
+- `unzip` (or `bsdtar`/`python3`) so the launcher can check your APK
+- Optional: `zenity` or `kdialog` for a graphical APK picker. Without one you type the path in the terminal.
+- A **Roblox APK for 64-bit ARM** (`arm64-v8a`, or a universal APK that includes it) that you
+  supply yourself. It must be a single `.apk`: Waydroid can't install split bundles (`.xapk`, `.apks`, `.apkm`).
+
+## Distro notes
+
+FKB Launcher is a single Bash script. It works the same on any distro and doesn't care about
+your init system: it uses systemd or OpenRC if it finds them, otherwise it starts the Waydroid
+container itself. It gets root through `sudo`, `doas` or `pkexec`, whichever you have.
+
+### Arch Linux / Arch Linux ARM
+
+```bash
+yay -S waydroid            # AUR (or paru)
+sudo pacman -S unzip zenity
+```
+
+The stock `linux`, `linux-lts` and `linux-zen` kernels include binder. With other kernels,
+install `binder_linux-dkms` from the AUR. See the [ArchWiki page](https://wiki.archlinux.org/title/Waydroid).
+
+### Gentoo
+
+```bash
+sudo eselect repository enable guru
+sudo emaint sync -r guru
+sudo emerge app-containers/waydroid app-arch/unzip
+```
+
+In your kernel config enable `CONFIG_ANDROID_BINDER_IPC=y` and `CONFIG_ANDROID_BINDERFS=y`
+(Device Drivers → Android), plus the netfilter NAT/masquerade options emerge warns about.
+Then rebuild the kernel.
+
+- **OpenRC:** if the ebuild installed an init script (`waydroid` or `waydroid-container`),
+  enable it with `rc-update add <name> default`. Without one, FKB Launcher runs
+  `waydroid -w container start` as root itself when needed.
+- **systemd:** `systemctl enable --now waydroid-container`
 
 ## Setup
 
 ```bash
-# 1. Install Waydroid with your package manager, then initialise it.
-#    -s GAPPS gives you the Play Store, which is the easiest way to get Roblox.
-sudo waydroid init -s GAPPS
-sudo systemctl enable --now waydroid-container
+# 1. Initialise Waydroid (downloads the ARM64 Android image)
+sudo waydroid init
 
 # 2. Install FKB Launcher (to ~/.local, no root needed)
 ./install.sh
 
-# 3. Get Roblox into Waydroid, EITHER from the Play Store
-#    (fkb-launcher's "full UI" mode shows the Android desktop):
-FKB_WAYDROID_FULL_UI=1 fkb-launcher
-#    OR from an arm64-v8a / universal .apk you have:
-fkb-launcher install-apk ~/Downloads/roblox.apk
-
-# 4. Check everything
+# 3. Check everything
 fkb-launcher doctor
+
+# 4. Launch. The first time, it asks you to choose your arm64-v8a Roblox APK.
+fkb-launcher
 ```
 
-Using a GAPPS image means registering the Waydroid device with Google once. See the
-[Waydroid FAQ](https://docs.waydro.id/faq/google-play-certification).
+To choose or replace the APK yourself at any time:
+
+```bash
+fkb-launcher install-apk                       # opens a file picker
+fkb-launcher install-apk ~/Downloads/roblox.apk
+fkb-launcher check-apk ~/Downloads/roblox.apk  # check only, install nothing
+```
+
+Before handing an APK to Waydroid, the launcher checks that:
+
+1. it is a single `.apk` file, not a split bundle
+2. it is the Roblox app (`com.roblox.client`). Set `FKB_FORCE=1` to override.
+3. it contains `arm64-v8a` native code. 32-bit ARM or x86-only builds are refused, with the ABIs found.
 
 ## Usage
 
 ```bash
 fkb-launcher                                          # open Roblox
 fkb-launcher 'https://www.roblox.com/games/606849621' # join a game
+fkb-launcher install-apk                              # choose / replace your Roblox APK
 fkb-launcher stop                                     # shut down Waydroid
 fkb-launcher doctor                                   # diagnose problems
 ```
@@ -66,6 +111,8 @@ name override it.
 | `FKB_BACKEND` | `auto` | `auto` (Sober if installed, else Waydroid), `waydroid`, or `sober` |
 | `FKB_WAYDROID_FULL_UI` | `0` | `1` shows the full Android desktop |
 | `FKB_SESSION_TIMEOUT` | `60` | Seconds to wait for Waydroid to boot |
+| `FKB_NO_GUI` | `0` | `1` always asks for the APK path in the terminal |
+| `FKB_INIT` | auto | Force `systemd`, `openrc` or `other` |
 
 The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
 `~/.local/state/fkb-launcher/`.
@@ -80,7 +127,7 @@ The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
 ## Development
 
 ```bash
-tests/run.sh      # runs against a fake waydroid; no Android needed
+tests/run.sh      # runs against a fake waydroid and generated test APKs; no Android needed
 ```
 
 ## Uninstall

@@ -7,6 +7,9 @@
 # builds, running in a Waydroid container. If Sober (the Vinegar team's
 # Roblox runner) is installed and runnable, it can be used instead.
 #
+# FKB Launcher never downloads Roblox: on first launch it asks you to choose
+# your own 64-bit ARM (arm64-v8a) Roblox APK and checks it before installing.
+#
 # Backends:
 #   waydroid  Roblox Android app (com.roblox.client) inside Waydroid
 #   sober     org.vinegarhq.Sober flatpak
@@ -15,7 +18,7 @@
 set -euo pipefail
 
 readonly APP_NAME="FKB Launcher"
-readonly VERSION="0.1.0"
+readonly VERSION="0.2.0"
 readonly PROG="${0##*/}"
 readonly ROBLOX_PKG="com.roblox.client"
 readonly SOBER_ID="org.vinegarhq.Sober"
@@ -117,6 +120,159 @@ to_android_uri() {
     fi
 }
 
+# ------------------------------------------------------- privileges / init
+
+# Runs a command as root with whatever the system offers:
+# already root, sudo, doas (common on Gentoo/Arch), or pkexec when there is no terminal.
+as_root() {
+    if [[ $EUID -eq 0 ]]; then "$@"
+    elif [[ -t 0 ]] && have sudo; then sudo "$@"
+    elif [[ -t 0 ]] && have doas; then doas "$@"
+    elif have pkexec; then pkexec "$@"
+    elif have sudo; then sudo "$@"
+    else die "need root to run '$*' but found no sudo, doas or pkexec"
+    fi
+}
+
+init_system() {
+    if [[ -n "${FKB_INIT:-}" ]]; then echo "$FKB_INIT"
+    elif [[ -d /run/systemd/system ]]; then echo systemd
+    elif have rc-service || [[ -d /run/openrc ]]; then echo openrc
+    else echo other
+    fi
+}
+
+# Name of the OpenRC service that runs the Waydroid container, if any.
+openrc_service() {
+    local s
+    for s in waydroid-container waydroid; do
+        [[ -x "/etc/init.d/$s" ]] && { echo "$s"; return 0; }
+    done
+    return 1
+}
+
+container_running() {
+    case "$(init_system)" in
+        systemd) systemctl is-active --quiet waydroid-container 2>/dev/null && return 0 ;;
+        openrc)
+            local s
+            if s="$(openrc_service)"; then
+                rc-service "$s" status >/dev/null 2>&1 && return 0
+            fi ;;
+    esac
+    # Init-agnostic fallback: is a container manager process alive?
+    pgrep -f 'waydroid.* container start' >/dev/null 2>&1
+}
+
+start_container() {
+    local s
+    case "$(init_system)" in
+        systemd)
+            log "starting waydroid-container (systemd; may ask for your password)"
+            as_root systemctl start waydroid-container && return 0 ;;
+        openrc)
+            if s="$(openrc_service)"; then
+                log "starting $s (OpenRC; may ask for your password)"
+                as_root rc-service "$s" start && return 0
+            fi ;;
+    esac
+    # No service file (e.g. Gentoo without the init script): run the manager directly.
+    log "starting the Waydroid container manager directly (may ask for your password)"
+    mkdir -p "$STATE_DIR"
+    as_root setsid -f waydroid -w container start >>"$STATE_DIR/waydroid-container.log" 2>&1
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        container_running && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# ------------------------------------------------------------ APK handling
+
+zip_list() { # lists the entries of a zip/APK, one per line
+    if have unzip; then unzip -Z1 "$1" 2>/dev/null
+    elif have bsdtar; then bsdtar -tf "$1" 2>/dev/null
+    elif have python3; then python3 -I -c 'import sys,zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$1" 2>/dev/null
+    else return 2
+    fi
+}
+
+zip_cat() { # zip_cat <zip> <member>  -> member contents on stdout
+    if have unzip; then unzip -p "$1" "$2" 2>/dev/null
+    elif have bsdtar; then bsdtar -xOf "$1" "$2" 2>/dev/null
+    elif have python3; then python3 -I -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$1" "$2" 2>/dev/null
+    else return 2
+    fi
+}
+
+# Prints the native ABIs an APK ships (lib/<abi>/...), one per line.
+apk_abis() {
+    zip_list "$1" | sed -n 's|^lib/\([^/]*\)/.*|\1|p' | sort -u
+}
+
+# Checks that FILE is a single 64-bit ARM Roblox APK. Dies with a reason if not.
+validate_apk() {
+    local apk="$1" entries abis
+    [[ -f "$apk" ]] || die "no such file: $apk"
+    case "${apk,,}" in
+        *.apk) ;;
+        *.xapk|*.apks|*.apkm)
+            die "'${apk##*/}' is a split APK bundle. Waydroid installs single APK files only: choose a single arm64-v8a (or universal) Roblox .apk." ;;
+        *) die "'${apk##*/}' is not an .apk file" ;;
+    esac
+
+    local rc=0
+    entries="$(zip_list "$apk")" || rc=$?
+    (( rc == 2 )) && die "can't inspect APKs: install unzip (or bsdtar/python3)"
+    (( rc == 0 )) || die "'${apk##*/}' is not a valid APK (not a zip archive)"
+    grep -qx 'AndroidManifest.xml' <<<"$entries" || die "'${apk##*/}' is not a valid APK (no AndroidManifest.xml)"
+
+    # Package name is stored in the binary manifest as UTF-16 or UTF-8.
+    if ! zip_cat "$apk" AndroidManifest.xml | LC_ALL=C grep -aqE 'com\.roblox\.client|c.o.m.\..r.o.b.l.o.x.\..c.l.i.e.n.t'; then
+        [[ "${FKB_FORCE:-0}" == 1 ]] || die "'${apk##*/}' doesn't look like the Roblox app ($ROBLOX_PKG). Use FKB_FORCE=1 to install it anyway."
+        warn "'${apk##*/}' doesn't look like Roblox; installing anyway (FKB_FORCE=1)"
+    fi
+
+    abis="$(apk_abis "$apk" | tr '\n' ' ')"
+    if [[ -z "$abis" ]]; then
+        die "'${apk##*/}' contains no native libraries. It is probably the base part of a split bundle; choose a full arm64-v8a Roblox .apk."
+    fi
+    if [[ " $abis" != *" arm64-v8a "* ]]; then
+        die "'${apk##*/}' is not a 64-bit ARM build (it contains: ${abis% }). Choose the arm64-v8a Roblox APK."
+    fi
+    log "APK OK: Roblox, 64-bit ARM (ABIs: ${abis% })"
+}
+
+# Asks the user to choose a Roblox APK. Prints the chosen path.
+# FKB Launcher never downloads an APK: you supply your own.
+choose_apk() {
+    local title="Select a 64-bit ARM (arm64-v8a) Roblox APK" f=""
+    local gui=0
+    [[ "${FKB_NO_GUI:-0}" != 1 && -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && gui=1
+
+    if (( gui )) && have zenity; then
+        f="$(zenity --file-selection --title="$title" --filename="$HOME/Downloads/" \
+                --file-filter='Android APK (*.apk) | *.apk *.APK' --file-filter='All files | *' 2>/dev/null)" || true
+    elif (( gui )) && have kdialog; then
+        f="$(kdialog --title "$title" --getopenfilename "$HOME/Downloads" 'Android APK (*.apk)' 2>/dev/null)" || true
+    elif (( gui )) && have yad; then
+        f="$(yad --file --title="$title" --file-filter='Android APK | *.apk' 2>/dev/null)" || true
+    elif [[ -t 0 ]]; then
+        {
+            echo
+            echo "$APP_NAME needs a Roblox APK for 64-bit ARM (arm64-v8a)."
+            echo "It does not download one for you: pick the file you have."
+        } >&2
+        read -e -r -p "Path to Roblox .apk: " f || true
+        f="${f/#\~/$HOME}"
+    else
+        die "Roblox is not installed. Run '$PROG install-apk' in a terminal, or install zenity/kdialog for a file picker."
+    fi
+    [[ -n "$f" ]] || die "no APK selected"
+    printf '%s\n' "$f"
+}
+
 # ------------------------------------------------------------ backends
 
 sober_installed() {
@@ -128,8 +284,9 @@ waydroid_session_running() {
 }
 
 waydroid_initialized() {
-    waydroid status 2>/dev/null | grep -Eq '^Container:' &&
-        ! waydroid status 2>/dev/null | grep -qi 'not initialized'
+    local out
+    out="$(waydroid status 2>&1)" || true
+    [[ -n "$out" ]] && ! grep -qi 'not initialized' <<<"$out"
 }
 
 roblox_installed_in_waydroid() {
@@ -140,13 +297,8 @@ ensure_waydroid_session() {
     have waydroid || die "Waydroid is not installed. Run '$PROG doctor' for setup steps."
     waydroid_initialized || die "Waydroid is not initialized. Run: sudo waydroid init"
 
-    if ! systemctl is-active --quiet waydroid-container 2>/dev/null; then
-        warn "waydroid-container service is not active; trying to start it (may ask for your password)"
-        if have pkexec && [[ ! -t 0 ]]; then
-            pkexec systemctl start waydroid-container || true
-        else
-            sudo systemctl start waydroid-container || true
-        fi
+    if ! container_running; then
+        start_container || die "could not start the Waydroid container. Run '$PROG doctor'."
     fi
 
     if ! waydroid_session_running; then
@@ -165,13 +317,31 @@ ensure_waydroid_session() {
     fi
 }
 
+install_apk() { # install_apk <file>  (session must be running)
+    validate_apk "$1"
+    log "installing ${1##*/} into Waydroid..."
+    waydroid app install "$1" || die "waydroid failed to install ${1##*/}"
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        roblox_installed_in_waydroid && { log "Roblox installed."; return 0; }
+        sleep 1
+    done
+    die "install finished but $ROBLOX_PKG is not listed; check 'waydroid app list'"
+}
+
 launch_waydroid() {
     local uri="${1:-}" target
     ensure_waydroid_session
-    roblox_installed_in_waydroid ||
-        die "Roblox is not installed in Waydroid. Install it with '$PROG install-apk <roblox.apk>' or from the Play Store in Waydroid."
+    if ! roblox_installed_in_waydroid; then
+        log "Roblox is not installed in Waydroid yet."
+        local apk
+        apk="$(choose_apk)" || exit 1
+        install_apk "$apk"
+    fi
 
-    [[ "$FKB_WAYDROID_FULL_UI" == 1 ]] && { waydroid show-full-ui >/dev/null 2>&1 & }
+    if [[ "$FKB_WAYDROID_FULL_UI" == 1 ]]; then
+        waydroid show-full-ui >/dev/null 2>&1 &
+    fi
 
     if [[ -n "$uri" ]]; then
         target="$(to_android_uri "$uri")"
@@ -222,33 +392,30 @@ cmd_launch() {
 
 cmd_install_apk() {
     local apk="${1:-}"
-    [[ -n "$apk" ]] || die "usage: $PROG install-apk <path-to-roblox.apk>"
-    [[ -f "$apk" ]] || die "no such file: $apk"
-    case "$apk" in
-        *.apk) ;;
-        *.xapk|*.apks|*.apkm) die "split APK bundles are not supported by 'waydroid app install'; use a single universal or arm64-v8a .apk" ;;
-    esac
+    if [[ -z "$apk" ]]; then apk="$(choose_apk)" || exit 1; fi
+    validate_apk "$apk"          # fail fast, before booting Android
     ensure_waydroid_session
-    log "installing $apk into Waydroid..."
-    waydroid app install "$apk"
-    if roblox_installed_in_waydroid; then
-        log "Roblox installed. Start it with: $PROG"
-    else
-        warn "install finished but $ROBLOX_PKG is not listed yet; check 'waydroid app list'"
-    fi
+    install_apk "$apk"
+    log "start it with: $PROG"
+}
+
+cmd_check_apk() {
+    local apk="${1:-}"
+    if [[ -z "$apk" ]]; then apk="$(choose_apk)" || exit 1; fi
+    validate_apk "$apk"
 }
 
 cmd_stop() {
     have waydroid || die "Waydroid is not installed."
-    waydroid_session_running && waydroid session stop
+    if waydroid_session_running; then waydroid session stop; fi
     log "Waydroid session stopped"
 }
 
-check() { # check <0|1> <label> [hint]
+check() { # check <0|1> <label> [hint] [optional]
     if [[ "$1" == 0 ]]; then
         printf '  [ ok ] %s\n' "$2"
     else
-        printf '  [FAIL] %s\n' "$2"
+        if [[ -n "${4:-}" ]]; then printf '  [ -- ] %s\n' "$2"; else printf '  [FAIL] %s\n' "$2"; fi
         if [[ -n "${3:-}" ]]; then printf '         -> %s\n' "$3"; fi
     fi
 }
@@ -256,7 +423,9 @@ check() { # check <0|1> <label> [hint]
 try() { if "$@" >/dev/null 2>&1; then echo 0; else echo 1; fi; }
 
 has_binder() {
-    [[ -e /dev/binder || -e /dev/binderfs ]] || grep -q binder /proc/filesystems 2>/dev/null
+    [[ -e /dev/binder || -e /dev/binderfs ]] ||
+        grep -q binder /proc/filesystems 2>/dev/null ||
+        modinfo binder_linux >/dev/null 2>&1
 }
 
 on_wayland() { [[ "${XDG_SESSION_TYPE:-}" == wayland || -n "${WAYLAND_DISPLAY:-}" ]]; }
@@ -265,11 +434,59 @@ links_registered() {
     [[ "$(xdg-mime query default x-scheme-handler/roblox-player 2>/dev/null)" == fkb-launcher.desktop ]]
 }
 
+have_zip_tool() { have unzip || have bsdtar || have python3; }
+have_picker()   { have zenity || have kdialog || have yad; }
+
+distro_id() {
+    local id like
+    id="$(sed -n 's/^ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
+    like="$(sed -n 's/^ID_LIKE="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
+    case " $id $like " in
+        *" gentoo "*) echo gentoo ;;
+        *" arch "*|*" archarm "*) echo arch ;;
+        *" debian "*|*" ubuntu "*) echo debian ;;
+        *" fedora "*) echo fedora ;;
+        *) echo "${id:-unknown}" ;;
+    esac
+}
+
+# Distro-specific hints for doctor.
+hint() {
+    local what="$1" d
+    d="$(distro_id)"
+    case "$what:$d" in
+        install:arch)    echo "Waydroid is in the AUR: 'yay -S waydroid' (or 'paru -S waydroid'). Arch Linux ARM works the same way." ;;
+        install:gentoo)  echo "Waydroid is in GURU: 'eselect repository enable guru && emaint sync -r guru && emerge app-containers/waydroid'" ;;
+        install:debian)  echo "see https://docs.waydro.id/usage/install-on-desktops (repo.waydro.id)" ;;
+        install:fedora)  echo "sudo dnf install waydroid" ;;
+        install:*)       echo "see https://docs.waydro.id/usage/install-on-desktops" ;;
+        binder:arch)     echo "the stock linux, linux-lts and linux-zen kernels include binder; for other kernels install binder_linux-dkms (AUR)" ;;
+        binder:gentoo)   echo "enable CONFIG_ANDROID_BINDER_IPC=y and CONFIG_ANDROID_BINDERFS=y (Device Drivers -> Android), plus the netfilter NAT/masquerade options emerge warns about, then rebuild the kernel" ;;
+        binder:*)        echo "your kernel needs CONFIG_ANDROID_BINDER_IPC (binder_linux module or binderfs)" ;;
+        service:*)
+            case "$(init_system)" in
+                systemd) echo "sudo systemctl enable --now waydroid-container" ;;
+                openrc)
+                    local svc
+                    if svc="$(openrc_service)"; then echo "sudo rc-update add $svc default && sudo rc-service $svc start"
+                    else echo "no OpenRC script found; $PROG will run 'waydroid -w container start' as root itself when needed"
+                    fi ;;
+                *) echo "$PROG will run 'waydroid -w container start' as root when needed" ;;
+            esac ;;
+        zip:arch)   echo "sudo pacman -S unzip" ;;
+        zip:gentoo) echo "sudo emerge app-arch/unzip" ;;
+        zip:*)      echo "install unzip" ;;
+        picker:arch)   echo "optional: sudo pacman -S zenity (GNOME) or kdialog (KDE) for a graphical APK picker" ;;
+        picker:gentoo) echo "optional: emerge gnome-extra/zenity or kde-apps/kdialog for a graphical APK picker" ;;
+        picker:*)      echo "optional: install zenity or kdialog for a graphical APK picker" ;;
+    esac
+}
+
 cmd_doctor() {
     echo "$APP_NAME $VERSION"
     echo "System: $(uname -srm)"
-    echo "Distro: $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null || true)"
-    echo "Session: ${XDG_SESSION_TYPE:-unknown}  Wayland display: ${WAYLAND_DISPLAY:-none}"
+    echo "Distro: $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null || true) [$(distro_id)]"
+    echo "Init: $(init_system)   Session: ${XDG_SESSION_TYPE:-unknown}   Wayland display: ${WAYLAND_DISPLAY:-none}"
     echo "Backend setting: $FKB_BACKEND -> $(FKB_NO_LOG=1 pick_backend 2>/dev/null || echo '?')"
     echo
 
@@ -278,23 +495,28 @@ cmd_doctor() {
     echo
 
     echo "Waydroid backend"
-    check "$(try have waydroid)" "waydroid installed" "install it: https://docs.waydro.id/usage/install-on-desktops"
+    check "$(try have waydroid)" "waydroid installed" "$(hint install)"
     if have waydroid; then
-        check "$(try has_binder)" "kernel binder support" "your kernel needs CONFIG_ANDROID_BINDER_IPC (binder_linux module or binderfs)"
-        check "$(try systemctl is-active --quiet waydroid-container)" "waydroid-container service running" "sudo systemctl enable --now waydroid-container"
-        check "$(try waydroid_initialized)" "waydroid initialized" "sudo waydroid init   (add -s GAPPS for the Play Store)"
+        check "$(try has_binder)" "kernel binder support" "$(hint binder)"
+        check "$(try container_running)" "Waydroid container running" "$(hint service)"
+        check "$(try waydroid_initialized)" "waydroid initialized" "sudo waydroid init   (Android image matches your CPU: arm64 on ARM64)"
         check "$(try on_wayland)" "running under Wayland" "Waydroid needs a Wayland session; on X11 run it inside 'cage' or 'weston'"
         if waydroid_session_running; then
-            check "$(try roblox_installed_in_waydroid)" "Roblox app installed in Waydroid" "$PROG install-apk <roblox.apk>, or install from the Play Store"
+            check "$(try roblox_installed_in_waydroid)" "Roblox app installed in Waydroid" "run '$PROG install-apk' and choose your arm64-v8a Roblox APK"
         else
             echo "  [ -- ] Roblox app check skipped (Waydroid session not running; '$PROG' starts it)"
         fi
     fi
     echo
 
+    echo "Choosing your APK"
+    check "$(try have_zip_tool)" "can inspect APKs (unzip, bsdtar or python3)" "$(hint zip)"
+    check "$(try have_picker)" "graphical file picker (zenity, kdialog or yad)" "$(hint picker)" optional
+    echo
+
     echo "Sober backend (optional)"
-    check "$(try have flatpak)" "flatpak installed" "only needed for Sober"
-    check "$(try sober_installed)" "Sober installed" "Sober is x86_64-focused; on ARM64 Waydroid is the supported path"
+    check "$(try have flatpak)" "flatpak installed" "only needed for Sober" optional
+    check "$(try sober_installed)" "Sober installed" "Sober is x86_64-focused; on ARM64 Waydroid is the supported path" optional
     echo
 
     echo "Link handling"
@@ -310,11 +532,16 @@ $APP_NAME $VERSION - Roblox launcher for Linux ARM64
 Usage:
   $PROG [LINK]               Launch Roblox, or join the game in LINK
   $PROG launch [LINK]        Same as above
-  $PROG install-apk FILE     Install a Roblox .apk into Waydroid
+  $PROG install-apk [FILE]   Install your arm64-v8a Roblox .apk into Waydroid
+                             (no FILE: opens a file picker)
+  $PROG check-apk [FILE]     Check an APK is Roblox for 64-bit ARM, without installing
   $PROG stop                 Stop the Waydroid session
   $PROG doctor               Check that everything is set up
   $PROG uri LINK             Show the deep link a browser link turns into
   $PROG --version | --help
+
+$APP_NAME never downloads Roblox. The first time you launch, it asks
+you to choose your own 64-bit ARM (arm64-v8a) Roblox APK.
 
 LINK can be a roblox-player: / roblox:// link (what the website's Play
 button opens) or a https://www.roblox.com/games/<id> URL.
@@ -339,6 +566,7 @@ main() {
         -V|--version)   echo "$APP_NAME $VERSION" ;;
         doctor)         cmd_doctor ;;
         install-apk)    shift; cmd_install_apk "${1:-}" ;;
+        check-apk)      shift; cmd_check_apk "${1:-}" ;;
         stop)           cmd_stop ;;
         uri)            shift; to_android_uri "${1:?usage: $PROG uri LINK}" ;;
         launch)         shift; cmd_launch "${1:-}" ;;
