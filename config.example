@@ -1,7 +1,8 @@
 # Copy to ~/.config/fkb-launcher/config
 # Environment variables with the same name take priority.
 
-# auto = Sober if installed, otherwise Waydroid
+# auto = Sober if installed; else Waydroid if the kernel has binder; else the Android VM
+# (auto | waydroid | vm | sober)
 FKB_BACKEND=auto
 
 # 1 = show the whole Android desktop instead of just the Roblox window
@@ -12,3 +13,13 @@ FKB_SESSION_TIMEOUT=60
 
 # 1 = always ask for the Roblox APK path in the terminal instead of a file picker
 FKB_NO_GUI=0
+
+# --- Android VM backend (for kernels without binder) ---
+# Your own Android arm64 disk image (never modified)
+FKB_VM_IMAGE=
+# FKB_VM_MEMORY=4096        MiB of RAM
+# FKB_VM_CPUS=4
+# FKB_VM_PORT=5555          local port forwarded to Android's adb
+# FKB_VM_GL=auto            auto | 0 | 1  (virtio-gpu OpenGL)
+# FKB_VM_FIRMWARE=          path to QEMU_EFI.fd if it is not found automatically
+# FKB_VM_BOOT_TIMEOUT=240   seconds to wait for Android to boot

@@ -116,7 +116,8 @@ name override it.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `FKB_BACKEND` | `auto` | `auto` (Sober if installed, else Waydroid), `waydroid`, or `sober` |
+| `FKB_BACKEND` | `auto` | `auto` (Sober if installed, else Waydroid if the kernel has binder, else the Android VM), `waydroid`, `vm`, or `sober` |
+| `FKB_VM_IMAGE` | empty | Your Android arm64 disk image for the `vm` backend |
 | `FKB_WAYDROID_FULL_UI` | `0` | `1` shows the full Android desktop |
 | `FKB_SESSION_TIMEOUT` | `60` | Seconds to wait for Waydroid to boot |
 | `FKB_NO_GUI` | `0` | `1` always asks for the APK path in the terminal |
@@ -124,6 +125,39 @@ name override it.
 
 The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
 `~/.local/state/fkb-launcher/`.
+
+## No binder? Use the Android VM backend
+
+Waydroid needs your kernel to have Android's *binder*. If it doesn't, FKB Launcher
+can run the same Roblox Android app inside a small Android virtual machine
+(QEMU + KVM) instead. The VM has its own kernel, so your host kernel needs no
+binder, only KVM (`/dev/kvm`).
+
+You supply two things, as with the Roblox APK, because FKB Launcher downloads nothing:
+
+1. **An Android arm64 disk image** (`.img` or `.qcow2`) that boots under QEMU's `virt`
+   machine, with adb over the network on port 5555 and no adb authorisation prompt.
+2. **Your arm64-v8a Roblox APK**, as before.
+
+```bash
+# Arch / Arch Linux ARM
+sudo pacman -S qemu-system-aarch64 qemu-img android-tools edk2-aarch64
+sudo usermod -aG kvm "$USER"      # then log out and back in
+```
+
+Choose the image in **Settings -> Android image**, or put it in the config file:
+
+```
+FKB_VM_IMAGE=/path/to/android-arm64.img
+FKB_BACKEND=auto     # picks the VM automatically when there is no binder and an image is set
+```
+
+Your image is never modified: changes go to an overlay under
+`~/.local/state/fkb-launcher/vm/`. `fkb-launcher doctor` checks every piece.
+
+**Honest limits.** This backend has only been tested against simulated QEMU and adb, not
+on real hardware. It needs KVM to work on your kernel (not guaranteed on every Apple
+Silicon distro). Graphics go through virtio-gpu, which can be slower than Waydroid.
 
 ## Known limitations
 

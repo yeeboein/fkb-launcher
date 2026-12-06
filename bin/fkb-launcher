@@ -12,13 +12,16 @@
 #
 # Backends:
 #   waydroid  Roblox Android app (com.roblox.client) inside Waydroid
+#   vm        the same app inside an Android VM (QEMU + KVM); needs no kernel
+#             binder support, only /dev/kvm and an Android arm64 image you supply
 #   sober     org.vinegarhq.Sober flatpak
-#   auto      sober if installed for this machine, else waydroid (default)
+#   auto      sober if installed; else waydroid if the kernel has binder;
+#             else vm if an Android image is configured (default)
 
 set -euo pipefail
 
 readonly APP_NAME="FKB Launcher"
-readonly VERSION="0.3.0"
+readonly VERSION="0.4.0"
 readonly PROG="${0##*/}"
 readonly ROBLOX_PKG="com.roblox.client"
 readonly SOBER_ID="org.vinegarhq.Sober"
@@ -29,9 +32,16 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/fkb-launcher"
 LOG_FILE="$STATE_DIR/launcher.log"
 
 # Defaults (override in $CONFIG_FILE or via environment).
-: "${FKB_BACKEND:=auto}"           # auto | waydroid | sober
+: "${FKB_BACKEND:=auto}"           # auto | waydroid | vm | sober
 : "${FKB_WAYDROID_FULL_UI:=0}"     # 1 = show full Android UI instead of just Roblox
 : "${FKB_SESSION_TIMEOUT:=60}"     # seconds to wait for the Waydroid session
+: "${FKB_VM_IMAGE:=}"              # your Android arm64 disk image (vm backend)
+: "${FKB_VM_MEMORY:=4096}"         # MiB of RAM for the VM
+: "${FKB_VM_CPUS:=4}"              # CPU cores for the VM
+: "${FKB_VM_PORT:=5555}"           # local port forwarded to Android's adb
+: "${FKB_VM_FIRMWARE:=}"           # UEFI firmware (QEMU_EFI.fd); auto-detected if empty
+: "${FKB_VM_GL:=auto}"             # auto | 0 | 1  (virtio-gpu OpenGL acceleration)
+: "${FKB_VM_BOOT_TIMEOUT:=240}"    # seconds to wait for Android to boot
 
 # ---------------------------------------------------------------- helpers
 
@@ -391,14 +401,180 @@ launch_sober() {
     fi
 }
 
+# ------------------------------------------------------------ VM backend
+# Runs Android in a QEMU/KVM virtual machine and talks to it over adb. Nothing
+# here needs the host kernel to have binder: the guest has its own kernel.
+# You supply the Android arm64 disk image (FKB_VM_IMAGE); FKB Launcher keeps
+# your image untouched and stores changes in a copy-on-write overlay.
+
+vm_dir()     { echo "$STATE_DIR/vm"; }
+vm_have_qemu() { have qemu-system-aarch64 && have qemu-img; }
+vm_have_adb()  { have adb; }
+vm_have_kvm() {
+    [[ -n "${FKB_TEST_KVM:-}" ]] && { [[ "$FKB_TEST_KVM" == 1 ]]; return; }
+    [[ -r /dev/kvm && -w /dev/kvm ]]
+}
+vm_image_ok() { [[ -n "$FKB_VM_IMAGE" && -f "$FKB_VM_IMAGE" ]]; }
+
+# Prints the path of an aarch64 UEFI firmware file, or fails.
+vm_firmware() {
+    local f
+    if [[ -n "$FKB_VM_FIRMWARE" ]]; then
+        [[ -f "$FKB_VM_FIRMWARE" ]] && { echo "$FKB_VM_FIRMWARE"; return 0; }
+        return 1
+    fi
+    for f in /usr/share/edk2/aarch64/QEMU_EFI.fd \
+             /usr/share/edk2-armvirt/aarch64/QEMU_EFI.fd \
+             /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
+             /usr/share/AAVMF/AAVMF_CODE.fd \
+             /usr/share/qemu/edk2-aarch64-code.fd \
+             /usr/share/edk2/aarch64/QEMU_CODE.fd; do
+        [[ -f "$f" ]] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+vm_running() {
+    local p
+    p="$(cat "$(vm_dir)/qemu.pid" 2>/dev/null)" || return 1
+    [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null || return 1
+    # A finished-but-not-yet-reaped process (zombie) is not a running VM.
+    [[ "$(sed 's/.*) //; s/ .*//' "/proc/$p/stat" 2>/dev/null)" != Z ]]
+}
+
+vm_adb() { adb -s "127.0.0.1:$FKB_VM_PORT" "$@"; }
+
+vm_booted() {
+    local out
+    out="$(vm_adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" || return 1
+    [[ "$out" == 1 ]]
+}
+
+roblox_installed_in_vm() {
+    local out
+    out="$(vm_adb shell pm list packages "$ROBLOX_PKG" 2>/dev/null | tr -d '\r')" || return 1
+    grep -qx "package:$ROBLOX_PKG" <<<"$out"
+}
+
+vm_start() {
+    vm_have_qemu || die "QEMU is not installed. $(hint vm_install)"
+    vm_have_adb  || die "adb is not installed. $(hint adb)"
+    vm_have_kvm  || die "/dev/kvm is not usable. $(hint kvm)"
+    vm_image_ok  || die "no Android image chosen. $(hint vm_image)"
+    local fw dir overlay fmt base gpu display
+    fw="$(vm_firmware)" || die "no aarch64 UEFI firmware found. $(hint firmware)"
+    dir="$(vm_dir)"; overlay="$dir/disk.qcow2"
+    mkdir -p "$dir"
+
+    case "${FKB_VM_IMAGE,,}" in *.qcow2) fmt=qcow2 ;; *) fmt=raw ;; esac
+    if [[ -f "$overlay" ]]; then
+        base="$(cat "$dir/base" 2>/dev/null || true)"
+        [[ "$base" == "$FKB_VM_IMAGE" ]] ||
+            die "the Android image changed (was: ${base:-unknown}). Delete $dir to start fresh with the new one; Roblox will need installing again."
+    else
+        log "creating the VM disk overlay (your image is not modified)"
+        qemu-img create -q -f qcow2 -F "$fmt" -b "$FKB_VM_IMAGE" "$overlay" || die "could not create the VM disk"
+        printf '%s' "$FKB_VM_IMAGE" >"$dir/base"
+    fi
+
+    gpu="virtio-gpu-pci"; display="gtk"
+    case "$FKB_VM_GL" in
+        1) gpu="virtio-gpu-gl-pci"; display="gtk,gl=on" ;;
+        auto)
+            if qemu-system-aarch64 -device help 2>&1 | grep -q 'virtio-gpu-gl-pci'; then
+                gpu="virtio-gpu-gl-pci"; display="gtk,gl=on"
+            fi ;;
+    esac
+
+    log "starting the Android VM (${FKB_VM_CPUS} cores, ${FKB_VM_MEMORY} MiB, $gpu)"
+    nohup qemu-system-aarch64 \
+        -name "FKB Android" \
+        -machine virt,gic-version=max -accel kvm -cpu host \
+        -smp "$FKB_VM_CPUS" -m "$FKB_VM_MEMORY" \
+        -bios "$fw" \
+        -drive "if=none,id=hd0,file=$overlay,format=qcow2,cache=writeback,discard=unmap" \
+        -device virtio-blk-pci,drive=hd0 \
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${FKB_VM_PORT}-:5555" \
+        -device virtio-net-pci,netdev=n0 \
+        -device qemu-xhci -device usb-kbd -device usb-tablet \
+        -device "$gpu" -display "$display" \
+        -pidfile "$dir/qemu.pid" \
+        >>"$dir/qemu.log" 2>&1 &
+    disown 2>/dev/null || true
+}
+
+ensure_vm() {
+    if ! vm_running; then vm_start; fi
+    vm_have_adb || die "adb is not installed. $(hint adb)"
+    log "waiting for Android to boot (up to ${FKB_VM_BOOT_TIMEOUT}s; the first boot is the slowest)..."
+    local waited=0 state
+    until vm_booted; do
+        adb connect "127.0.0.1:$FKB_VM_PORT" >/dev/null 2>&1 || true
+        state="$(adb devices 2>/dev/null | awk -v d="127.0.0.1:$FKB_VM_PORT" '$1==d{print $2}')"
+        [[ "$state" == unauthorized ]] &&
+            die "Android refused adb (unauthorized). Use an image where adb debugging is enabled without a prompt (ro.adb.secure=0)."
+        vm_running || die "the Android VM stopped while starting (see $(vm_dir)/qemu.log)"
+        (( waited >= FKB_VM_BOOT_TIMEOUT )) &&
+            die "Android did not finish booting within ${FKB_VM_BOOT_TIMEOUT}s. Check that the image has adb over the network on port 5555 (see $(vm_dir)/qemu.log)."
+        sleep 2
+        (( waited += 2 )) || true
+    done
+    sleep 2
+}
+
+install_apk_vm() { # install_apk_vm <file>  (VM must be booted)
+    validate_apk "$1"
+    log "installing ${1##*/} into the Android VM..."
+    vm_adb install -r "$1" >/dev/null || die "adb failed to install ${1##*/}"
+    roblox_installed_in_vm || die "install finished but $ROBLOX_PKG is not listed"
+    log "Roblox installed."
+}
+
+launch_vm() {
+    local uri="${1:-}" target
+    ensure_vm
+    if ! roblox_installed_in_vm; then
+        log "Roblox is not installed in the Android VM yet."
+        local apk
+        apk="$(choose_apk)" || exit 1
+        install_apk_vm "$apk"
+    fi
+    if [[ -n "$uri" ]]; then
+        target="$(to_android_uri "$uri")"
+        if [[ -n "$target" ]]; then
+            log "joining: $target"
+            vm_adb shell am start -a android.intent.action.VIEW -d "'$target'" "$ROBLOX_PKG" >/dev/null
+            return
+        fi
+        warn "could not read a place from '$uri'; opening Roblox home instead"
+    fi
+    log "launching Roblox (Android VM)"
+    vm_adb shell monkey -p "$ROBLOX_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 ||
+        die "could not start $ROBLOX_PKG in the VM"
+}
+
+stop_vm() {
+    vm_running || { log "the Android VM is not running"; return 0; }
+    vm_adb shell reboot -p >/dev/null 2>&1 || true
+    local i p
+    for i in 1 2 3 4 5 6 7 8 9 10; do vm_running || break; sleep 1; done
+    if vm_running; then
+        p="$(cat "$(vm_dir)/qemu.pid")"; kill "$p" 2>/dev/null || true
+    fi
+    adb disconnect "127.0.0.1:$FKB_VM_PORT" >/dev/null 2>&1 || true
+    log "Android VM stopped"
+}
+
 pick_backend() {
     case "$FKB_BACKEND" in
-        sober|waydroid) printf '%s\n' "$FKB_BACKEND" ;;
+        sober|waydroid|vm) printf '%s\n' "$FKB_BACKEND" ;;
         auto)
             if sober_installed; then echo sober
+            elif have waydroid && has_binder; then echo waydroid
+            elif vm_image_ok && vm_have_qemu; then echo vm
             else echo waydroid
             fi ;;
-        *) die "unknown backend '$FKB_BACKEND' (use auto, waydroid or sober)" ;;
+        *) die "unknown backend '$FKB_BACKEND' (use auto, waydroid, vm or sober)" ;;
     esac
 }
 
@@ -411,6 +587,7 @@ cmd_launch() {
     case "$backend" in
         sober)    launch_sober "$uri" ;;
         waydroid) launch_waydroid "$uri" ;;
+        vm)       launch_vm "$uri" ;;
     esac
 }
 
@@ -418,8 +595,11 @@ cmd_install_apk() {
     local apk="${1:-}"
     if [[ -z "$apk" ]]; then apk="$(choose_apk)" || exit 1; fi
     validate_apk "$apk"          # fail fast, before booting Android
-    ensure_waydroid_session
-    install_apk "$apk"
+    case "$(pick_backend)" in
+        vm)      ensure_vm; install_apk_vm "$apk" ;;
+        sober)   die "Sober manages its own Roblox app; there is no APK to install." ;;
+        *)       ensure_waydroid_session; install_apk "$apk" ;;
+    esac
     log "start it with: $PROG"
 }
 
@@ -459,8 +639,21 @@ cmd_status() {
     echo "container=$cont"
     echo "session=$run"
     # unknown (-1) when the session is off: we can't ask Android without booting it.
-    if [[ $run == 1 ]]; then echo "roblox=$inst"; else echo "roblox=-1"; fi
+    if [[ "$(FKB_NO_LOG=1 pick_backend 2>/dev/null || true)" != vm ]]; then
+        if [[ $run == 1 ]]; then echo "roblox=$inst"; else echo "roblox=-1"; fi
+    fi
+    echo "qemu=$(yn vm_have_qemu)"
+    echo "adb=$(yn vm_have_adb)"
+    echo "kvm=$(yn vm_have_kvm)"
+    echo "firmware=$(yn vm_firmware)"
+    echo "vm_image=$(yn vm_image_ok)"
+    echo "vm_running=$(yn vm_running)"
+    if [[ "$(FKB_NO_LOG=1 pick_backend 2>/dev/null || true)" == vm ]]; then
+        # Only ask Android when it is already up: asking would boot nothing, so -1 otherwise.
+        if vm_running && vm_booted; then echo "roblox=$(yn roblox_installed_in_vm)"; else echo "roblox=-1"; fi
+    fi
     echo "links=$(yn links_registered)"
+    echo "hint_vm_install=$(hint vm_install)"
     echo "hint_install=$(hint install)"
     echo "hint_binder=$(hint binder)"
     echo "hint_service=$(hint service)"
@@ -469,6 +662,7 @@ cmd_status() {
 }
 
 cmd_stop() {
+    if [[ "$(FKB_NO_LOG=1 pick_backend 2>/dev/null || true)" == vm ]]; then stop_vm; return; fi
     have waydroid || die "Waydroid is not installed."
     if waydroid_session_running; then waydroid session stop; fi
     log "Waydroid session stopped"
@@ -537,6 +731,16 @@ hint() {
                     fi ;;
                 *) echo "$PROG will run 'waydroid -w container start' as root when needed" ;;
             esac ;;
+        vm_install:arch)   echo "sudo pacman -S qemu-system-aarch64 qemu-img android-tools edk2-aarch64" ;;
+        vm_install:gentoo) echo "emerge app-emulation/qemu (with the aarch64 target, USE=virgl for graphics) dev-util/android-tools, plus an aarch64 UEFI firmware (edk2)" ;;
+        vm_install:*)      echo "install qemu-system-aarch64, qemu-img, adb (android-tools) and an aarch64 UEFI firmware (edk2 / AAVMF)" ;;
+        adb:arch)   echo "sudo pacman -S android-tools" ;;
+        adb:gentoo) echo "sudo emerge dev-util/android-tools" ;;
+        adb:*)      echo "install adb (android-tools / android-platform-tools)" ;;
+        kvm:*)      echo "run 'sudo usermod -aG kvm \$USER' then log out and in. If /dev/kvm does not exist, this kernel or boot mode has no KVM (it needs CONFIG_KVM and the CPU started at EL2)" ;;
+        firmware:arch)   echo "sudo pacman -S edk2-aarch64, or set FKB_VM_FIRMWARE=/path/to/QEMU_EFI.fd" ;;
+        firmware:*)      echo "install an aarch64 UEFI firmware (edk2 / AAVMF, file QEMU_EFI.fd) or set FKB_VM_FIRMWARE=/path/to/QEMU_EFI.fd" ;;
+        vm_image:*)      echo "set FKB_VM_IMAGE=/path/to/android-arm64.img in $CONFIG_FILE (an Android arm64 disk image you supply, with adb over the network on port 5555 and no adb prompt)" ;;
         zip:arch)   echo "sudo pacman -S unzip" ;;
         zip:gentoo) echo "sudo emerge app-arch/unzip" ;;
         zip:*)      echo "install unzip" ;;
@@ -589,6 +793,14 @@ cmd_doctor() {
     fi
     echo
 
+    echo "Android VM backend (for kernels without binder)"
+    check "$(try vm_have_qemu)" "QEMU for aarch64 installed" "$(hint vm_install)" optional
+    check "$(try vm_have_adb)" "adb installed" "$(hint adb)" optional
+    check "$(try vm_have_kvm)" "KVM usable (/dev/kvm)" "$(hint kvm)" optional
+    check "$(try vm_firmware)" "aarch64 UEFI firmware found" "$(hint firmware)" optional
+    check "$(try vm_image_ok)" "Android image chosen (FKB_VM_IMAGE)" "$(hint vm_image)" optional
+    echo
+
     echo "Choosing your APK"
     check "$(try have_zip_tool)" "can inspect APKs (unzip, bsdtar or python3)" "$(hint zip)"
     check "$(try have_picker)" "graphical file picker (zenity, kdialog or yad)" "$(hint picker)" optional
@@ -612,10 +824,10 @@ $APP_NAME $VERSION - Roblox launcher for Linux ARM64
 Usage:
   $PROG [LINK]               Launch Roblox, or join the game in LINK
   $PROG launch [LINK]        Same as above
-  $PROG install-apk [FILE]   Install your arm64-v8a Roblox .apk into Waydroid
+  $PROG install-apk [FILE]   Install your arm64-v8a Roblox .apk (Waydroid or the Android VM)
                              (no FILE: opens a file picker)
   $PROG check-apk [FILE]     Check an APK is Roblox for 64-bit ARM, without installing
-  $PROG stop                 Stop the Waydroid session
+  $PROG stop                 Stop the Waydroid session / Android VM
   $PROG doctor               Check that everything is set up
   $PROG uri LINK             Show the deep link a browser link turns into
   $PROG --version | --help
@@ -627,7 +839,10 @@ LINK can be a roblox-player: / roblox:// link (what the website's Play
 button opens) or a https://www.roblox.com/games/<id> URL.
 
 Options (env vars or $CONFIG_FILE):
-  FKB_BACKEND=auto|waydroid|sober   (current: $FKB_BACKEND)
+  FKB_BACKEND=auto|waydroid|vm|sober (current: $FKB_BACKEND)
+  FKB_VM_IMAGE=FILE                 Android arm64 image for the vm backend
+  FKB_VM_MEMORY=4096  FKB_VM_CPUS=4  FKB_VM_PORT=5555  FKB_VM_GL=auto|0|1
+  FKB_VM_FIRMWARE=FILE  FKB_VM_BOOT_TIMEOUT=240
   FKB_WAYDROID_FULL_UI=0|1          show the whole Android desktop
   FKB_SESSION_TIMEOUT=60            seconds to wait for Waydroid to boot
 USAGE
@@ -636,7 +851,8 @@ USAGE
 main() {
     declare -gA _FKB_ENV_SET=()
     local v
-    for v in FKB_BACKEND FKB_WAYDROID_FULL_UI FKB_SESSION_TIMEOUT; do
+    for v in FKB_BACKEND FKB_WAYDROID_FULL_UI FKB_SESSION_TIMEOUT FKB_VM_IMAGE FKB_VM_MEMORY \
+             FKB_VM_CPUS FKB_VM_PORT FKB_VM_FIRMWARE FKB_VM_GL FKB_VM_BOOT_TIMEOUT; do
         [[ -n "$(printenv "$v" || true)" ]] && _FKB_ENV_SET[$v]=1
     done
     load_config

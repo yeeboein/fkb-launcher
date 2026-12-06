@@ -19,7 +19,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_ID = "org.fkb.Launcher"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 CONFIG = os.path.join(GLib.get_user_config_dir(), "fkb-launcher", "config")
 # Languages the window can be shown in. Names are written in their own language.
 LANGS = [("auto", None), ("en", "English"), ("es", "Español"), ("fr", "Français"), ("de", "Deutsch"),
@@ -77,7 +77,8 @@ def set_language(choice="auto"):
 
 
 def backends():
-    return [("auto", _("Automatic")), ("waydroid", _("Waydroid (Android Roblox)")), ("sober", "Sober")]
+    return [("auto", _("Automatic")), ("waydroid", _("Waydroid (Android Roblox)")),
+            ("vm", _("Android VM (no binder needed)")), ("sober", "Sober")]
 
 CSS = b"""
 .fkb-logo { background: #3ddc97; color: #062b1c; border-radius: 22px; font-weight: 800;
@@ -267,8 +268,9 @@ class Window(Adw.ApplicationWindow):
     def build_setup(self):
         self.g_machine = Adw.PreferencesGroup(title=_("This computer"))
         self.g_waydroid = Adw.PreferencesGroup(title=_("Waydroid (runs Android apps)"))
+        self.g_vm = Adw.PreferencesGroup(title=_("Android VM (QEMU + KVM)"))
         self.g_roblox = Adw.PreferencesGroup(title=_("Roblox and links"))
-        return make_page(self.g_machine, self.g_waydroid, self.g_roblox)
+        return make_page(self.g_machine, self.g_waydroid, self.g_vm, self.g_roblox)
 
     def add_row(self, group, title, state, sub="", button=None):
         """state: ok | bad | warn | info"""
@@ -299,7 +301,24 @@ class Window(Adw.ApplicationWindow):
                         "unless your distro offers a 4K-page kernel or has already handled this.") if apple else
                       _("Android images expect 4K pages. Boot a 4K-page kernel.")),
             "init": _("Run: sudo waydroid init"),
+            "vm_install": _("Install QEMU for aarch64, adb and an aarch64 UEFI firmware (edk2). On Arch: "
+                            "sudo pacman -S qemu-system-aarch64 qemu-img android-tools edk2-aarch64"),
+            "kvm": _("Add your user to the kvm group (sudo usermod -aG kvm $USER) and log in again. "
+                     "If /dev/kvm does not exist, this kernel has no KVM."),
+            "vm_image": _("Choose an Android arm64 disk image in Settings."),
+            "binder_vm": _("Or use the Android VM backend in Settings."),
         }[kind]
+
+    def vm_problem(self):
+        """First thing missing for the Android VM backend, as (title, hint), or None."""
+        flag = lambda k: self.st.get(k) == "1"  # noqa: E731
+        if not (flag("qemu") and flag("adb") and flag("firmware")):
+            return _("The Android VM isn't ready"), self.hint("vm_install")
+        if not flag("kvm"):
+            return _("The Android VM isn't ready"), self.hint("kvm")
+        if not flag("vm_image"):
+            return _("The Android VM isn't ready"), self.hint("vm_image")
+        return None
 
     def page_k(self):
         return int(self.st.get("page_size", "0") or 0) // 1024
@@ -311,6 +330,10 @@ class Window(Adw.ApplicationWindow):
         self.setup_rows = []
         flag = lambda k: s.get(k) == "1"  # noqa: E731
         m, w, r = self.g_machine, self.g_waydroid, self.g_roblox
+        v = self.g_vm
+        use_vm = s.get("backend") == "vm"
+        w.set_visible(not use_vm)
+        v.set_visible(use_vm)
 
         model = s.get("model", "unknown")
         self.add_row(m, _("Model"), "info", _("Unknown") if model == "unknown" else model)
@@ -324,7 +347,19 @@ class Window(Adw.ApplicationWindow):
         else:
             self.add_row(m, _("Memory page size"), "warn", _("{k}K pages.").format(k=self.page_k()) + " " + self.hint("pages"))
 
-        if not flag("waydroid"):
+        if use_vm:
+            self.add_row(v, _("QEMU installed"), "ok" if flag("qemu") else "bad",
+                         "" if flag("qemu") else self.hint("vm_install"))
+            self.add_row(v, _("adb installed"), "ok" if flag("adb") else "bad",
+                         "" if flag("adb") else self.hint("vm_install"))
+            self.add_row(v, _("UEFI firmware found"), "ok" if flag("firmware") else "bad",
+                         "" if flag("firmware") else self.hint("vm_install"))
+            self.add_row(v, _("KVM available"), "ok" if flag("kvm") else "bad",
+                         "" if flag("kvm") else self.hint("kvm"))
+            self.add_row(v, _("Android image chosen"), "ok" if flag("vm_image") else "bad",
+                         "" if flag("vm_image") else self.hint("vm_image"),
+                         None if flag("vm_image") else (_("Choose image…"), self.choose_image))
+        elif not flag("waydroid"):
             self.add_row(w, _("Waydroid installed"), "bad", self.hint("install"))
         else:
             self.add_row(w, _("Waydroid installed"), "ok")
@@ -336,8 +371,9 @@ class Window(Adw.ApplicationWindow):
                 self.add_row(w, _("Container running"), "ok")
             else:
                 self.add_row(w, _("Container running"), "info", _("Starts automatically when you press Launch Roblox."))
-        self.add_row(w, _("Wayland session"), "ok" if flag("wayland") else "warn",
-                     "" if flag("wayland") else _("Waydroid needs Wayland. On X11, run it inside cage or weston."))
+        if not use_vm:
+            self.add_row(w, _("Wayland session"), "ok" if flag("wayland") else "warn",
+                         "" if flag("wayland") else _("Waydroid needs Wayland. On X11, run it inside cage or weston."))
 
         rb = s.get("roblox", "-1")
         if rb == "1":
@@ -346,7 +382,9 @@ class Window(Adw.ApplicationWindow):
             self.add_row(r, _("Roblox app installed"), "bad", _("Choose your arm64-v8a Roblox APK."),
                          (_("Choose APK…"), lambda: self.choose_apk(launch_after=False)))
         else:
-            self.add_row(r, _("Roblox app installed"), "info", _("Checked once the Waydroid session is running."))
+            self.add_row(r, _("Roblox app installed"), "info",
+                         _("Checked once the Android VM is running.") if use_vm
+                         else _("Checked once the Waydroid session is running."))
         self.add_row(r, _("Can inspect APK files"), "ok" if flag("zip_tool") else "bad",
                      "" if flag("zip_tool") else _("Install unzip (or bsdtar / python3)."))
         self.add_row(r, _("Website Play button opens FKB Launcher"), "ok" if flag("links") else "warn",
@@ -359,7 +397,7 @@ class Window(Adw.ApplicationWindow):
         g = Adw.PreferencesGroup(title=_("Launcher"), description=_("Saved to ~/.config/fkb-launcher/config"))
 
         self.backend_row = Adw.ComboRow(title=_("Roblox backend"),
-                                        subtitle=_("Automatic uses Sober if it is installed, otherwise Waydroid"))
+                                        subtitle=_("Automatic uses Sober if it is installed, then Waydroid, or the Android VM if your kernel has no binder"))
         opts = backends()
         self.backend_row.set_model(Gtk.StringList.new([label for _k, label in opts]))
         keys = [k for k, _l in opts]
@@ -367,6 +405,13 @@ class Window(Adw.ApplicationWindow):
         self.backend_row.set_selected(keys.index(cur) if cur in keys else 0)
         self.backend_row.connect("notify::selected", lambda r, _p: self.save({"FKB_BACKEND": keys[r.get_selected()]}))
         g.add(self.backend_row)
+
+        self.image_row = Adw.ActionRow(title=_("Android image (for the VM backend)"),
+                                       subtitle=conf.get("FKB_VM_IMAGE") or _("None chosen"))
+        image_btn = Gtk.Button(label=_("Choose image…"), valign=Gtk.Align.CENTER)
+        image_btn.connect("clicked", lambda *_a: self.choose_image())
+        self.image_row.add_suffix(image_btn)
+        g.add(self.image_row)
 
         self.fullui_row = Adw.SwitchRow(title=_("Show the full Android desktop"),
                                         subtitle=_("Instead of only the Roblox window"))
@@ -458,11 +503,15 @@ class Window(Adw.ApplicationWindow):
         flag = lambda k: s.get(k) == "1"  # noqa: E731
         if not s:
             return b, w
-        if s.get("backend") != "sober":
+        if s.get("backend") == "vm":
+            problem = self.vm_problem()
+            if problem:
+                b.append(problem)
+        elif s.get("backend") != "sober":
             if not flag("waydroid"):
                 b.append((_("Waydroid isn't installed"), self.hint("install")))
             elif not flag("binder"):
-                b.append((_("Your kernel has no binder support"), self.hint("binder")))
+                b.append((_("Your kernel has no binder support"), self.hint("binder") + " " + self.hint("binder_vm")))
             elif not flag("initialized"):
                 b.append((_("Waydroid isn't initialized"), self.hint("init")))
         if flag("apple_silicon") and not flag("gpu"):
@@ -500,13 +549,16 @@ class Window(Adw.ApplicationWindow):
                                       "happen inside Roblox itself."))
 
         if rb == "1":
-            self.apk_row.set_subtitle(_("Installed in Waydroid"))
+            self.apk_row.set_subtitle(_("Installed in the Android VM") if s.get("backend") == "vm"
+                                      else _("Installed in Waydroid"))
             self.apk_btn.set_label(_("Replace APK…"))
         elif rb == "0":
             self.apk_row.set_subtitle(_("Not installed yet"))
             self.apk_btn.set_label(_("Choose APK…"))
         else:
-            self.apk_row.set_subtitle(_("Installed state is checked once Waydroid is running"))
+            self.apk_row.set_subtitle(_("Installed state is checked once the Android VM is running")
+                                      if s.get("backend") == "vm"
+                                      else _("Installed state is checked once Waydroid is running"))
             self.apk_btn.set_label(_("Choose APK…"))
         self.apk_row.set_visible(s.get("backend") != "sober")
         self.set_busy(self.busy, self.busy_label.get_label())
@@ -580,6 +632,19 @@ class Window(Adw.ApplicationWindow):
 
         dlg.open(self, None, chosen)
 
+    def choose_image(self):
+        dlg = Gtk.FileDialog(title=_("Select an Android arm64 disk image"))
+
+        def chosen(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return  # cancelled
+            self.image_row.set_subtitle(f.get_path())
+            self.save({"FKB_VM_IMAGE": f.get_path()})
+
+        dlg.open(self, None, chosen)
+
     def install(self, path, launch_after, link):
         def done(code, lines):
             if code != 0:
@@ -616,9 +681,12 @@ class Window(Adw.ApplicationWindow):
         GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
 
     def stop_waydroid(self):
-        self.run(["stop"], _("Stopping Waydroid…"),
-                 lambda code, lines: (self.toasts.add_toast(Adw.Toast.new(_("Waydroid stopped") if code == 0 else _("Couldn't stop Waydroid"))),
-                                      self.refresh()))
+        vm = self.st.get("backend") == "vm"
+        self.run(["stop"], _("Stopping the Android VM…") if vm else _("Stopping Waydroid…"),
+                 lambda code, lines: (self.toasts.add_toast(Adw.Toast.new(
+                     (_("Android VM stopped") if vm else _("Waydroid stopped")) if code == 0
+                     else (_("Couldn't stop the Android VM") if vm else _("Couldn't stop Waydroid")))),
+                     self.refresh()))
 
 
 # ------------------------------------------------------------------ application

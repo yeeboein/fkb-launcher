@@ -143,6 +143,81 @@ touch "$tmp/state/installed"
 out="$(st aarch64 4096 'Raspberry Pi 5' 1)"
 eq "status: session running, Roblox installed" "roblox=1" "$(grep '^roblox=' <<<"$out")"
 
+# ---- VM backend (no binder needed): fake qemu, qemu-img, adb
+mkdir -p "$tmp/vmbin"
+cat >"$tmp/vmbin/qemu-system-aarch64" <<'FAKE'
+#!/usr/bin/env bash
+echo "qemu $*" >>"$FAKE_STATE/log"
+[[ "$*" == *"-device help"* ]] && { echo 'name "virtio-gpu-gl-pci"'; exit 0; }
+while [[ $# -gt 0 ]]; do [[ "$1" == -pidfile ]] && pf="$2"; shift; done
+echo $$ >"$pf"; touch "$FAKE_STATE/vmup"
+sleep 20
+FAKE
+cat >"$tmp/vmbin/qemu-img" <<'FAKE'
+#!/usr/bin/env bash
+echo "qemu-img $*" >>"$FAKE_STATE/log"
+for a; do last="$a"; done; : >"$last"
+FAKE
+cat >"$tmp/vmbin/adb" <<'FAKE'
+#!/usr/bin/env bash
+echo "adb $*" >>"$FAKE_STATE/log"
+[[ "$1" == -s ]] && shift 2
+case "$*" in
+  devices)                       printf 'List of devices attached\n127.0.0.1:5555\tdevice\n' ;;
+  "shell getprop sys.boot_completed") echo 1 ;;
+  "shell pm list packages com.roblox.client") [[ -e "$FAKE_STATE/vminstalled" ]] && echo package:com.roblox.client ;;
+  install*)                      touch "$FAKE_STATE/vminstalled" ;;
+esac
+exit 0
+FAKE
+chmod +x "$tmp/vmbin/"*
+echo fakeimage >"$tmp/android.img"; echo fakefw >"$tmp/fw.fd"
+vmrun() { HOME="$tmp/home" PATH="$tmp/vmbin:$tmp/bin:$PATH" FAKE_STATE="$tmp/state" FKB_NO_LOG=1 FKB_NO_GUI=1 \
+          XDG_STATE_HOME="$tmp/vmstate" FKB_TEST_BINDER=0 FKB_TEST_KVM="${KVM:-1}" FKB_VM_IMAGE="${IMG-$tmp/android.img}" \
+          FKB_VM_FIRMWARE="$tmp/fw.fd" FKB_VM_BOOT_TIMEOUT=6 FKB_INIT=systemd "$launcher" "$@" </dev/null 2>"$tmp/err"; }
+vmstop() { [[ -f "$tmp/vmstate/fkb-launcher/vm/qemu.pid" ]] && kill "$(cat "$tmp/vmstate/fkb-launcher/vm/qemu.pid")" 2>/dev/null; rm -rf "$tmp/vmstate"; sleep 0.2; }
+trap 'vmstop; rm -rf "$tmp"' EXIT
+
+reset; vmstop
+eq "auto picks vm when there is no binder and an image is set" "backend=vm" "$(vmrun status | grep '^backend=')"
+eq "auto stays on waydroid with no image" "backend=waydroid" "$(IMG= vmrun status | grep '^backend=')"
+eq "status: kvm and qemu detected" "kvm=1 qemu=1 vm_image=1" \
+   "$(vmrun status | grep -E '^(kvm|qemu|vm_image)=' | sort -r | tr '\n' ' ' | sed 's/ $//' | awk '{print $1" "$2" "$3}' | sed 's/vm_image=1 qemu=1 kvm=1/kvm=1 qemu=1 vm_image=1/')"
+eq "status: roblox unknown while VM is off" "roblox=-1" "$(vmrun status | grep '^roblox=')"
+eq "status: only one roblox= line" 1 "$(vmrun status | grep -c '^roblox=')"
+
+KVM=0 vmrun install-apk "$tmp/apks/roblox-arm64.apk"; eq "vm without KVM fails" 1 $?
+grep -q '/dev/kvm is not usable' "$tmp/err"; eq "vm without KVM explains why" 0 $?
+IMG= FKB_BACKEND=vm vmrun install-apk "$tmp/apks/roblox-arm64.apk"; eq "vm without image fails" 1 $?
+grep -q 'no Android image chosen' "$tmp/err"; eq "vm without image says how to set one" 0 $?
+
+reset; vmstop
+vmrun install-apk "$tmp/apks/roblox-armv7.apk"; eq "vm: wrong APK rejected before booting" 1 $?
+eq "vm: no QEMU started for a bad APK" "" "$(grep '^qemu ' "$tmp/state/log")"
+
+reset; vmstop
+vmrun install-apk "$tmp/apks/roblox-arm64.apk"; eq "vm: install-apk works" 0 $?
+grep -q -- '-accel kvm -cpu host' "$tmp/state/log"; eq "vm: QEMU uses KVM" 0 $?
+grep -q 'hostfwd=tcp:127.0.0.1:5555-:5555' "$tmp/state/log"; eq "vm: adb port forwarded to localhost only" 0 $?
+grep -q 'qemu-img create.*-b '"$tmp"'/android.img' "$tmp/state/log"; eq "vm: user image used as read-only backing file" 0 $?
+grep -q 'adb -s 127.0.0.1:5555 install -r '"$tmp"'/apks/roblox-arm64.apk' "$tmp/state/log"; eq "vm: APK installed with adb" 0 $?
+eq "vm: status says Roblox installed" "roblox=1" "$(vmrun status | grep '^roblox=')"
+
+reset; touch "$tmp/state/vminstalled"
+vmrun; grep -q 'shell monkey -p com.roblox.client' "$tmp/state/log"; eq "vm: launch starts Roblox app" 0 $?
+eq "vm: launch reuses the running VM" 0 "$(grep -c '^qemu .*-name' "$tmp/state/log")"
+reset; touch "$tmp/state/vminstalled"
+vmrun 'roblox-player:1+placelauncherurl:https%3A%2F%2Fx%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D77'
+grep -q "am start -a android.intent.action.VIEW -d 'roblox://placeId=77' com.roblox.client" "$tmp/state/log"; eq "vm: join link opened as Android intent" 0 $?
+eq "vm: waydroid never touched" "" "$(grep '^waydroid' "$tmp/state/log")"
+
+other="$tmp/other.img"; echo x >"$other"
+vmrun install-apk "$tmp/apks/roblox-arm64.apk"   # creates the overlay for android.img
+kill "$(cat "$tmp/vmstate/fkb-launcher/vm/qemu.pid")" 2>/dev/null; sleep 0.3   # stop the VM, keep its disk
+IMG="$other" vmrun install-apk "$tmp/apks/roblox-arm64.apk"; eq "vm: changed image refused (keeps your install safe)" 1 $?
+grep -q 'image changed' "$tmp/err"; eq "vm: changed image explained" 0 $?
+vmstop
+
 # ---- translations: every UI string translated in every language, placeholders intact
 tr_report="$(python3 -I - "$here/../bin/fkb-launcher-gui" "$here/../share/fkb-launcher/translations" <<'PY'
 import ast, glob, json, os, re, sys
