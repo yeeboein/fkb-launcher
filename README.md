@@ -124,6 +124,11 @@ The config file is parsed as plain `KEY=VALUE`, never executed. Logs go to
   NVIDIA GPUs are not supported by Waydroid.
 - On X11, run Waydroid inside a nested Wayland compositor such as `cage` or `weston`.
 
+## UI preview
+
+Open [`docs/preview.html`](docs/preview.html) in a browser to see the app-menu entry, the APK picker, link
+handling and `doctor` reports. It is a simulation: FKB Launcher itself is a command-line tool.
+
 ## Development
 
 ```bash

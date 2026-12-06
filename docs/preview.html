@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FKB Launcher: UI preview</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --muted: #8b93a7;
+    --accent: #3ddc97; --accent-ink: #062b1c; --warn: #f5b84b; --bad: #ff6b6b;
+    --term: #0b0d10; --dlg: #fafafa; --dlg-ink: #1f1f1f; --dlg-line: #dedede; --sel: #3584e4;
+    --mono: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", Menlo, monospace;
+    --sans: system-ui, "Cantarell", "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+  .app { display: grid; grid-template-columns: 280px 1fr; min-height: 100vh; }
+  aside { border-right: 1px solid var(--line); padding: 22px 18px; background: var(--panel); }
+  .brand { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; }
+  .logo { width: 34px; height: 34px; border-radius: 9px; background: var(--accent); color: var(--accent-ink);
+          display: grid; place-items: center; font-weight: 800; font-size: 13px; letter-spacing: .5px; }
+  .brand h1 { font-size: 17px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 18px; }
+  .scen { display: flex; flex-direction: column; gap: 4px; }
+  .scen button { all: unset; cursor: pointer; padding: 9px 11px; border-radius: 8px; color: var(--text); }
+  .scen button small { display: block; color: var(--muted); font-size: 12px; }
+  .scen button:hover { background: #1f2430; }
+  .scen button[aria-selected="true"] { background: #1d2a25; box-shadow: inset 3px 0 0 var(--accent); }
+  .scen button:focus-visible { outline: 2px solid var(--accent); }
+  .note { margin-top: 18px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 14px; }
+  .note code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+
+  main { padding: 22px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .caption h2 { margin: 0; font-size: 18px; }
+  .caption p { margin: 4px 0 0; color: var(--muted); max-width: 72ch; }
+  .controls { display: flex; gap: 8px; }
+  .btn { all: unset; cursor: pointer; padding: 6px 12px; border-radius: 7px; border: 1px solid var(--line); font-size: 13px; }
+  .btn:hover { background: #1f2430; }
+  .btn:focus-visible { outline: 2px solid var(--accent); }
+
+  /* the simulated desktop */
+  .desk { position: relative; flex: 1; min-height: 560px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line);
+          background: radial-gradient(1200px 600px at 80% -10%, #1d3b4a 0%, transparent 60%),
+                      radial-gradient(900px 500px at -10% 110%, #23263f 0%, transparent 55%), #12151c; }
+  .topbar { height: 28px; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: space-between;
+            padding: 0 12px; font-size: 12.5px; color: #cfd3dc; }
+  .win { position: absolute; border-radius: 10px; overflow: hidden; box-shadow: 0 18px 50px rgba(0,0,0,.55); }
+  .win .bar { height: 34px; display: flex; align-items: center; justify-content: center; position: relative; font-size: 13px; font-weight: 600; }
+  .win .bar .dots { position: absolute; right: 10px; display: flex; gap: 7px; }
+  .win .bar .dots i { width: 13px; height: 13px; border-radius: 50%; background: #5a5f6b; display: block; }
+
+  .terminal { left: 3%; top: 52px; width: 58%; height: calc(100% - 80px); background: var(--term); border: 1px solid #222832; }
+  .terminal .bar { background: #1a1e25; color: #c9ced8; }
+  .term-body { padding: 12px 14px; font: 12.8px/1.55 var(--mono); white-space: pre-wrap; overflow: auto; height: calc(100% - 34px); }
+  .t-prompt { color: var(--accent); } .t-cmd { color: #fff; }
+  .t-err { color: var(--bad); } .t-warn { color: var(--warn); } .t-dim { color: #7b8394; }
+  .t-ok { color: var(--accent); } .t-fail { color: var(--bad); } .t-skip { color: #7b8394; }
+  .cursor { display: inline-block; width: 8px; height: 15px; background: #cfd3dc; vertical-align: -2px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* GTK-style file chooser (what zenity shows) */
+  .chooser { right: 3%; top: 70px; width: 54%; min-width: 440px; background: var(--dlg); color: var(--dlg-ink); border: 1px solid #bbb; }
+  .chooser .bar { background: #ebebeb; border-bottom: 1px solid var(--dlg-line); justify-content: space-between; padding: 0 10px; }
+  .chooser .bar .title { flex: 1; text-align: center; }
+  .dbtn { all: unset; cursor: pointer; padding: 5px 12px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+  .dbtn.cancel { background: #e1e1e1; }
+  .dbtn.open { background: var(--sel); color: #fff; }
+  .dbtn[disabled] { opacity: .45; cursor: default; }
+  .dbtn:focus-visible { outline: 2px solid var(--sel); outline-offset: 1px; }
+  .chooser .body { display: grid; grid-template-columns: 150px 1fr; height: 300px; }
+  .places { border-right: 1px solid var(--dlg-line); padding: 8px 0; font-size: 13px; background: #f3f3f3; }
+  .places div { padding: 6px 14px; } .places .on { background: #dcdcdc; font-weight: 600; }
+  .files { overflow: auto; }
+  .path { padding: 8px 12px; font-size: 12.5px; border-bottom: 1px solid var(--dlg-line); color: #555; }
+  .files table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .files th { text-align: left; font-weight: 600; color: #666; padding: 6px 12px; border-bottom: 1px solid var(--dlg-line); }
+  .files td { padding: 7px 12px; }
+  .files tbody tr { cursor: pointer; }
+  .files tbody tr:hover td { background: #eef3fb; }
+  .files tbody tr[aria-selected="true"] td { background: var(--sel); color: #fff; }
+  .files tbody tr:focus-visible { outline: 2px solid var(--sel); outline-offset: -2px; }
+  .ficon { display: inline-block; width: 16px; height: 18px; border-radius: 2px; background: #78b66a; margin-right: 8px; vertical-align: -4px; }
+  .ficon.bundle { background: #c59a4b; }
+  .chooser .foot { display: flex; justify-content: flex-end; padding: 8px 12px; border-top: 1px solid var(--dlg-line); font-size: 12.5px; color: #555; gap: 6px; align-items: center; }
+  .chooser .foot select { font: inherit; padding: 3px 6px; }
+  .hintbox { position: absolute; right: 3%; top: 440px; width: 54%; min-width: 440px; font-size: 12.5px; color: #c9ced8;
+             background: rgba(10,12,16,.75); border: 1px dashed #3a4150; border-radius: 8px; padding: 9px 12px; }
+
+  /* app menu */
+  .menu { overflow: visible; left: 50%; top: 42%; transform: translate(-50%, -50%); width: min(720px, 92%); background: rgba(22,25,32,.92);
+          border: 1px solid #2c3240; padding: 22px; backdrop-filter: blur(6px); }
+  .search { background: #0e1015; border: 1px solid #2c3240; border-radius: 9px; padding: 9px 12px; color: #cfd3dc; margin-bottom: 18px; font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; }
+  .ico { text-align: center; font-size: 12.5px; color: #cfd3dc; position: relative; }
+  .ico .sq { width: 58px; height: 58px; margin: 0 auto 7px; border-radius: 14px; background: #2a3040; }
+  .ico.fkb .sq { background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-weight: 800; font-size: 16px;
+                 box-shadow: 0 0 0 3px rgba(61,220,151,.35); }
+  .ctx { position: absolute; left: 88%; top: 18px; z-index: 2; width: 240px; text-align: left; background: #232834; border: 1px solid #363d4d;
+         border-radius: 9px; padding: 5px; box-shadow: 0 10px 28px rgba(0,0,0,.5); }
+  .ctx div { padding: 7px 10px; border-radius: 6px; font-size: 13px; }
+  .ctx div:hover { background: #2f3646; }
+  .ctx hr { border: 0; border-top: 1px solid #363d4d; margin: 4px 0; }
+
+  /* browser + android window + notification */
+  .browser { left: 4%; top: 50px; width: 56%; height: 300px; background: #fff; color: #222; border: 1px solid #bbb; }
+  .browser .bar { background: #e9e9ec; justify-content: flex-start; padding-left: 12px; font-weight: 400; }
+  .url { background: #fff; border-radius: 6px; padding: 3px 10px; font-size: 12.5px; color: #444; width: 75%; }
+  .page { padding: 22px; }
+  .thumb { height: 120px; border-radius: 8px; background: linear-gradient(135deg, #b9c6d6, #e2e8ef); margin-bottom: 14px; }
+  .play { display: inline-block; background: #2b7a3d; color: #fff; padding: 9px 40px; border-radius: 8px; font-weight: 700; }
+  .xdg { left: 22%; top: 220px; width: 380px; background: #fff; color: #222; border: 1px solid #bbb; padding: 16px; font-size: 13px; }
+  .android { right: 4%; top: 60px; width: 34%; height: 62%; background: #11141a; border: 1px solid #333a48; }
+  .android .bar { background: #1c2029; color: #c9ced8; }
+  .android .screen { height: calc(100% - 34px); display: grid; place-items: center; text-align: center; color: #8b93a7; font-size: 13px; padding: 20px;
+                     background: repeating-linear-gradient(45deg, #151922 0 14px, #171b25 14px 28px); }
+  .toast { right: 18px; top: 40px; width: 360px; background: #242a35; border: 1px solid #353d4c; padding: 12px 14px; font-size: 13px; display: flex; gap: 12px; }
+  .toast .logo { flex: none; }
+  .toast b { display: block; margin-bottom: 2px; }
+
+  .hidden { display: none !important; }
+  @media (max-width: 980px) {
+    .app { grid-template-columns: 1fr; } aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    .terminal { width: 94%; height: 46%; } .chooser, .hintbox { left: 3%; right: auto; width: 94%; min-width: 0; top: auto; bottom: 16px; }
+    .hintbox { display: none; } .android { display: none; } .grid { grid-template-columns: repeat(3, 1fr); }
+  }
+  @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><div class="logo" aria-hidden="true">FKB</div><h1>FKB Launcher</h1></div>
+    <p class="sub">UI preview · Roblox launcher for Linux ARM64</p>
+    <nav class="scen" role="tablist" aria-label="Scenarios">
+      <button role="tab" data-s="menu">App menu<small>Launch, choose APK, check setup</small></button>
+      <button role="tab" data-s="first">First launch: choose your APK<small>Interactive: pick a file to test</small></button>
+      <button role="tab" data-s="join">Join from roblox.com<small>Play button opens FKB Launcher</small></button>
+      <button role="tab" data-s="arch">Setup check: Arch Linux ARM<small>fkb-launcher doctor, systemd</small></button>
+      <button role="tab" data-s="gentoo">Setup check: Gentoo<small>fkb-launcher doctor, OpenRC</small></button>
+      <button role="tab" data-s="notify">Error without a terminal<small>Desktop notification</small></button>
+    </nav>
+    <div class="note">
+      FKB Launcher is a command-line tool with a desktop entry. It has no window of its own. This page simulates the windows
+      and output it produces. Terminal text uses the launcher's real messages, and the <code>doctor</code> reports come from running it
+      against simulated ARM64 Arch and Gentoo systems.
+    </div>
+  </aside>
+
+  <main>
+    <div class="caption">
+      <h2 id="cap-title"></h2>
+      <p id="cap-text"></p>
+    </div>
+    <div class="controls"><button class="btn" id="replay">↻ Replay</button></div>
+
+    <div class="desk" id="desk">
+      <div class="topbar"><span>Activities</span><span id="clock">Sun 6 Dec 15:42</span><span>aarch64 · Wayland</span></div>
+
+      <!-- app menu -->
+      <div class="win menu hidden" id="w-menu">
+        <div class="search">fkb</div>
+        <div class="grid">
+          <div class="ico fkb"><div class="sq">FKB</div>FKB Launcher
+            <div class="ctx" role="menu" aria-label="FKB Launcher actions">
+              <div>Open</div><hr><div>Choose Roblox APK…</div><div>Check setup</div><div>Stop Waydroid session</div>
+            </div>
+          </div>
+          <div class="ico"><div class="sq"></div>Files</div>
+          <div class="ico"><div class="sq"></div>Terminal</div>
+          <div class="ico"><div class="sq"></div>Firefox</div>
+          <div class="ico"><div class="sq"></div>Settings</div>
+        </div>
+      </div>
+
+      <!-- browser -->
+      <div class="win browser hidden" id="w-browser">
+        <div class="bar"><span class="url">https://www.roblox.com/games/606849621/…</span></div>
+        <div class="page"><div class="thumb"></div><span class="play">▶ Play</span></div>
+      </div>
+      <div class="win xdg hidden" id="w-xdg">
+        <b>Open FKB Launcher?</b>
+        <p style="margin:6px 0 12px;color:#555">https://www.roblox.com wants to open a <code>roblox-player</code> link.</p>
+        <div style="display:flex;gap:8px;justify-content:flex-end"><span class="dbtn cancel">Cancel</span><span class="dbtn open">Open link</span></div>
+      </div>
+
+      <!-- terminal -->
+      <div class="win terminal hidden" id="w-term">
+        <div class="bar">alex@aarch64: ~<span class="dots"><i></i><i></i><i></i></span></div>
+        <div class="term-body" id="term" aria-live="polite"></div>
+      </div>
+
+      <!-- file chooser -->
+      <div class="win chooser hidden" id="w-chooser" role="dialog" aria-labelledby="ch-title">
+        <div class="bar">
+          <button class="dbtn cancel" id="ch-cancel">Cancel</button>
+          <span class="title" id="ch-title">Select a 64-bit ARM (arm64-v8a) Roblox APK</span>
+          <button class="dbtn open" id="ch-open" disabled>Open</button>
+        </div>
+        <div class="body">
+          <div class="places"><div>Home</div><div class="on">Downloads</div><div>Documents</div><div>Desktop</div></div>
+          <div class="files">
+            <div class="path">alex › Downloads</div>
+            <table>
+              <thead><tr><th>Name</th><th>Size</th></tr></thead>
+              <tbody id="ch-files"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="foot">
+          <select aria-label="File type"><option>Android APK (*.apk)</option><option>All files</option></select>
+        </div>
+      </div>
+      <div class="hintbox hidden" id="w-hint">Try each file: the launcher checks it before Waydroid sees it. Only a single
+        <code>.apk</code> of the Roblox app with <code>arm64-v8a</code> code gets through. Nothing is downloaded.</div>
+
+      <!-- android window -->
+      <div class="win android hidden" id="w-android">
+        <div class="bar">Roblox (Waydroid)<span class="dots"><i></i><i></i><i></i></span></div>
+        <div class="screen" id="android-text">The Android Roblox app runs here, in its own window.</div>
+      </div>
+
+      <!-- notification -->
+      <div class="win toast hidden" id="w-toast" role="status">
+        <div class="logo" aria-hidden="true">FKB</div>
+        <div><b>FKB Launcher</b><span id="toast-text"></span></div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const P = '[fkb-launcher]';
+const $ = (id) => document.getElementById(id);
+const term = $('term');
+let timers = [];
+const clearTimers = () => { timers.forEach(clearTimeout); timers = []; };
+const later = (ms, fn) => timers.push(setTimeout(fn, ms));
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function esc(s) { return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function line(text, cls) {
+  const cur = term.querySelector('.cursor'); if (cur) cur.remove();
+  const span = document.createElement('div');
+  if (cls) span.className = cls;
+  span.innerHTML = text;
+  term.appendChild(span);
+  const c = document.createElement('span'); c.className = 'cursor'; term.appendChild(c);
+  term.scrollTop = term.scrollHeight;
+}
+function prompt(cmd) { line(`<span class="t-prompt">alex@aarch64 ~ $</span> <span class="t-cmd">${esc(cmd)}</span>`); }
+function log(m)  { line(esc(`${P} ${m}`)); }
+function warn(m) { line(esc(`${P} warning: ${m}`), 't-warn'); }
+function err(m)  { line(esc(`${P} error: ${m}`), 't-err'); }
+// Plays a list of [delay, fn] steps.
+function play(steps) { let t = 0; for (const [d, fn] of steps) { t += reduce ? 0 : d; later(t, fn); } }
+
+function show(...ids) {
+  document.querySelectorAll('.desk .win, .hintbox').forEach(w => w.classList.add('hidden'));
+  ids.forEach(id => $(id).classList.remove('hidden'));
+}
+
+// ---------- file chooser (interactive APK validation)
+const FILES = [
+  { name: 'roblox-arm64-v8a.apk', size: '158 MB', kind: 'arm64' },
+  { name: 'roblox-universal.apk', size: '402 MB', kind: 'universal' },
+  { name: 'roblox-armeabi-v7a.apk', size: '141 MB', kind: 'armv7' },
+  { name: 'roblox-x86_64.apk', size: '164 MB', kind: 'x86' },
+  { name: 'Roblox.xapk', size: '170 MB', kind: 'bundle' },
+  { name: 'some-other-game-arm64.apk', size: '88 MB', kind: 'other' },
+];
+let selected = null;
+let viaInstallApk = false; // install-apk installs only; plain fkb-launcher installs then launches
+function buildChooser() {
+  const tb = $('ch-files'); tb.innerHTML = ''; selected = null; $('ch-open').disabled = true;
+  FILES.forEach((f, i) => {
+    const tr = document.createElement('tr');
+    tr.tabIndex = 0; tr.setAttribute('aria-selected', 'false');
+    tr.innerHTML = `<td><span class="ficon ${f.kind === 'bundle' ? 'bundle' : ''}"></span>${esc(f.name)}</td><td>${f.size}</td>`;
+    const pick = () => {
+      tb.querySelectorAll('tr').forEach(r => r.setAttribute('aria-selected', 'false'));
+      tr.setAttribute('aria-selected', 'true'); selected = f; $('ch-open').disabled = false;
+    };
+    tr.addEventListener('click', pick);
+    tr.addEventListener('dblclick', () => { pick(); choose(); });
+    tr.addEventListener('keydown', e => { if (e.key === 'Enter') { pick(); choose(); } if (e.key === ' ') { e.preventDefault(); pick(); } });
+    tb.appendChild(tr);
+  });
+}
+$('ch-open').addEventListener('click', () => choose());
+$('ch-cancel').addEventListener('click', () => { show('w-term'); err('no APK selected'); later(300, retry); });
+
+function choose() {
+  if (!selected) return;
+  const f = selected;
+  show('w-term');
+  const n = f.name;
+  switch (f.kind) {
+    case 'arm64': case 'universal': {
+      const abis = f.kind === 'arm64' ? 'arm64-v8a' : 'arm64-v8a armeabi-v7a x86 x86_64';
+      play([
+        [250, () => log(`APK OK: Roblox, 64-bit ARM (ABIs: ${abis})`)],
+        [500, () => log(`installing ${n} into Waydroid...`)],
+        [1500, () => log('Roblox installed.')],
+        ...(viaInstallApk ? [
+          [300, () => log('start it with: fkb-launcher')],
+          [300, () => prompt('')],
+        ] : [
+          [400, () => log('launching Roblox (Waydroid)')],
+          [600, () => { $('w-android').classList.remove('hidden'); $('android-text').textContent = 'The Android Roblox app runs here, in its own window. Next time, fkb-launcher opens it straight away.'; }],
+        ]),
+      ]);
+      break;
+    }
+    case 'armv7':
+      play([[250, () => err(`'${n}' is not a 64-bit ARM build (it contains: armeabi-v7a). Choose the arm64-v8a Roblox APK.`)], [400, retry]]); break;
+    case 'x86':
+      play([[250, () => err(`'${n}' is not a 64-bit ARM build (it contains: x86_64). Choose the arm64-v8a Roblox APK.`)], [400, retry]]); break;
+    case 'bundle':
+      play([[250, () => err(`'${n}' is a split APK bundle. Waydroid installs single APK files only: choose a single arm64-v8a (or universal) Roblox .apk.`)], [400, retry]]); break;
+    case 'other':
+      play([[250, () => err(`'${n}' doesn't look like the Roblox app (com.roblox.client). Use FKB_FORCE=1 to install it anyway.`)], [400, retry]]); break;
+  }
+}
+function retry() {
+  viaInstallApk = true;
+  prompt('fkb-launcher install-apk');
+  play([[500, () => { buildChooser(); $('w-chooser').classList.remove('hidden'); $('w-hint').classList.remove('hidden'); }]]);
+}
+
+// ---------- doctor reports (real output from simulated systems)
+const DOCTOR = {
+arch: `FKB Launcher 0.2.0
+System: Linux 6.17.9-1-aarch64-ARCH aarch64
+Distro: Arch Linux ARM [arch]
+Init: systemd   Session: wayland   Wayland display: wayland-0
+Backend setting: auto -> waydroid
+
+Architecture
+  [ ok ] 64-bit ARM CPU (aarch64)
+
+Waydroid backend
+  [ ok ] waydroid installed
+  [ ok ] kernel binder support
+  [ ok ] Waydroid container running
+  [ ok ] waydroid initialized
+  [ ok ] running under Wayland
+  [ ok ] Roblox app installed in Waydroid
+
+Choosing your APK
+  [ ok ] can inspect APKs (unzip, bsdtar or python3)
+  [ ok ] graphical file picker (zenity, kdialog or yad)
+
+Sober backend (optional)
+  [ ok ] flatpak installed
+  [ -- ] Sober installed
+         -> Sober is x86_64-focused; on ARM64 Waydroid is the supported path
+
+Link handling
+  [ ok ] roblox-player: links open with FKB Launcher
+
+Log file: /home/alex/.local/state/fkb-launcher/launcher.log`,
+gentoo: `FKB Launcher 0.2.0
+System: Linux 6.17.9-gentoo aarch64
+Distro: Gentoo Linux [gentoo]
+Init: openrc   Session: wayland   Wayland display: wayland-0
+Backend setting: auto -> waydroid
+
+Architecture
+  [ ok ] 64-bit ARM CPU (aarch64)
+
+Waydroid backend
+  [ ok ] waydroid installed
+  [ ok ] kernel binder support
+  [ -- ] Waydroid container running
+         -> no OpenRC script found; fkb-launcher will run 'waydroid -w container start' as root itself when needed
+  [ ok ] waydroid initialized
+  [ ok ] running under Wayland
+  [ -- ] Roblox app check skipped (Waydroid session not running; 'fkb-launcher' starts it)
+
+Choosing your APK
+  [ ok ] can inspect APKs (unzip, bsdtar or python3)
+  [ ok ] graphical file picker (zenity, kdialog or yad)
+
+Sober backend (optional)
+  [ -- ] flatpak installed
+         -> only needed for Sober
+  [ -- ] Sober installed
+         -> Sober is x86_64-focused; on ARM64 Waydroid is the supported path
+
+Link handling
+  [ ok ] roblox-player: links open with FKB Launcher
+
+Log file: /home/alex/.local/state/fkb-launcher/launcher.log`,
+};
+function doctorLine(l) {
+  let h = esc(l)
+    .replace('[ ok ]', '<span class="t-ok">[ ok ]</span>')
+    .replace('[FAIL]', '<span class="t-fail">[FAIL]</span>')
+    .replace('[ -- ]', '<span class="t-skip">[ -- ]</span>');
+  if (/^\s+-&gt;/.test(h)) h = `<span class="t-dim">${h}</span>`;
+  if (/^[A-Z]/.test(l) && !l.includes(':') && !l.startsWith('FKB')) h = `<b>${h}</b>`;
+  return h || ' ';
+}
+
+// ---------- scenarios
+const SCEN = {
+  menu: {
+    title: 'App menu',
+    text: 'install.sh adds an "FKB Launcher" entry. Open starts Roblox, and right-clicking gives the extra actions. "Choose Roblox APK…" opens the file picker at any time.',
+    run() { show('w-menu'); },
+  },
+  first: {
+    title: 'First launch: choose your APK',
+    text: 'FKB Launcher never downloads Roblox. The first time it runs, it asks for your own 64-bit ARM Roblox APK and checks it before installing. Pick a file below to see how each kind is handled.',
+    run() {
+      show('w-term'); term.innerHTML = ''; viaInstallApk = false;
+      prompt('fkb-launcher');
+      play([
+        [500, () => log('starting waydroid-container (systemd; may ask for your password)')],
+        [400, () => line('[sudo] password for alex: ', 't-dim')],
+        [900, () => log('starting Waydroid session...')],
+        [1400, () => log('Roblox is not installed in Waydroid yet.')],
+        [600, () => { buildChooser(); $('w-chooser').classList.remove('hidden'); $('w-hint').classList.remove('hidden'); }],
+      ]);
+    },
+  },
+  join: {
+    title: 'Join from roblox.com',
+    text: 'The Play button on roblox.com opens a roblox-player: link. FKB Launcher handles it, finds the place ID and opens that game in the Android app.',
+    run() {
+      show('w-browser'); term.innerHTML = '';
+      play([
+        [900, () => $('w-xdg').classList.remove('hidden')],
+        [1400, () => { show('w-term', 'w-browser'); prompt("fkb-launcher 'roblox-player:1+launchmode:play+…placeId%3D606849621…'"); }],
+        [500, () => log('joining: roblox://placeId=606849621')],
+        [700, () => { $('w-android').classList.remove('hidden'); $('android-text').textContent = 'Roblox opens straight into the game: roblox://placeId=606849621'; }],
+      ]);
+    },
+  },
+  arch: {
+    title: 'Setup check: Arch Linux ARM',
+    text: 'fkb-launcher doctor on an aarch64 Arch Linux ARM machine with systemd. Optional items show [ -- ] instead of failing.',
+    run() { runDoctor('arch'); },
+  },
+  gentoo: {
+    title: 'Setup check: Gentoo (OpenRC)',
+    text: 'Gentoo with OpenRC and no Waydroid init script. FKB Launcher starts the container manager itself (as root through sudo, doas or pkexec), so the check is informational.',
+    run() { runDoctor('gentoo'); },
+  },
+  notify: {
+    title: 'Error without a terminal',
+    text: 'Started from the app menu or a browser, there is no terminal to print to, so errors appear as a desktop notification. Here, Waydroid has not been initialised yet.',
+    run() {
+      show(); term.innerHTML = '';
+      play([[500, () => { $('toast-text').textContent = 'Waydroid is not initialized. Run: sudo waydroid init'; $('w-toast').classList.remove('hidden'); }]]);
+    },
+  },
+};
+function runDoctor(which) {
+  show('w-term'); term.innerHTML = '';
+  prompt('fkb-launcher doctor');
+  const lines = DOCTOR[which].split('\n');
+  play(lines.map((l, i) => [i === 0 ? 400 : 45, () => line(doctorLine(l))]));
+  play([[400 + lines.length * 45 + 200, () => prompt('')]]);
+}
+
+let current = 'first';
+function select(s) {
+  clearTimers(); current = s;
+  document.querySelectorAll('.scen button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.s === s)));
+  $('cap-title').textContent = SCEN[s].title; $('cap-text').textContent = SCEN[s].text;
+  SCEN[s].run();
+}
+document.querySelectorAll('.scen button').forEach(b => b.addEventListener('click', () => select(b.dataset.s)));
+$('replay').addEventListener('click', () => select(current));
+select('first');
+</script>
+</body>
+</html>

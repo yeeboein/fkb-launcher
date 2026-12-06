@@ -498,7 +498,12 @@ cmd_doctor() {
     check "$(try have waydroid)" "waydroid installed" "$(hint install)"
     if have waydroid; then
         check "$(try has_binder)" "kernel binder support" "$(hint binder)"
-        check "$(try container_running)" "Waydroid container running" "$(hint service)"
+        # Without a service to enable, the launcher starts the container itself: not a failure.
+        local svc_opt=""
+        if [[ "$(init_system)" == other ]] || { [[ "$(init_system)" == openrc ]] && ! openrc_service >/dev/null; }; then
+            svc_opt=optional
+        fi
+        check "$(try container_running)" "Waydroid container running" "$(hint service)" $svc_opt
         check "$(try waydroid_initialized)" "waydroid initialized" "sudo waydroid init   (Android image matches your CPU: arm64 on ARM64)"
         check "$(try on_wayland)" "running under Wayland" "Waydroid needs a Wayland session; on X11 run it inside 'cage' or 'weston'"
         if waydroid_session_running; then
